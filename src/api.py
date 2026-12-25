@@ -1,0 +1,597 @@
+"""FastAPI SSE + MCP + Static UI server for AlphaShield GRC AI Agent MVP.
+
+Single-origin architecture: serves the strict-CSP Audit Studio UI at `/` and all
+REST / SSE / MCP endpoints under `/api/*`, `/mcp`, `/health` on one port (8000).
+Includes bounded asyncio concurrency control, sliding-window rate limiting (optional
+Redis backend), weak ETag + gzip for static assets, and fail-closed static allowlist.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import gzip
+import json
+import logging
+import mimetypes
+import threading
+import time
+import uuid
+from collections import deque
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from src.agent_graph import AuditAgentRuntime
+from src.config import Settings
+from src.context import ContextManager
+from src.db import Database
+from src.eval_harness import run_golden_eval
+from src.llm import LLMClient
+from src.mcp_server import MCPServer
+from src.observability import TraceRecorder
+from src.rag import RAGEngine
+from src.seed_data import seed_database
+
+WEB_ROOT = Path(__file__).resolve().parent.parent / "web"
+ALLOWED_STATIC_EXTS = frozenset({".html", ".css", ".js", ".svg", ".png", ".ico", ".json"})
+ALLOWED_UPLOAD_EXTS = frozenset({".pdf", ".md", ".txt", ".csv", ".json"})
+logger = logging.getLogger(__name__)
+
+UI_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "geolocation=(), microphone=(), camera=()",
+    "Content-Security-Policy": (
+        "default-src 'self'; connect-src 'self'; style-src 'self'; "
+        "script-src 'self'; img-src 'self' data:; frame-ancestors 'none'"
+    ),
+}
+API_SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+}
+
+
+# ---------------------------------------------------------------------------
+# Sliding-window rate limiter (local memory + optional Redis backend)
+# ---------------------------------------------------------------------------
+
+
+class RateLimiter:
+    """Per-client sliding-window limiter with optional Redis ZSET upgrade."""
+
+    def __init__(self, rpm: int = 120, redis_url: str | None = None) -> None:
+        self.rpm = max(10, rpm)
+        self._lock = threading.Lock()
+        self._buckets: dict[str, deque[float]] = {}
+        self._redis = None
+        if redis_url:
+            try:
+                import redis  # type: ignore[import-not-found]
+
+                client = redis.Redis.from_url(redis_url, socket_connect_timeout=1.0)
+                client.ping()
+                self._redis = client
+            except Exception:
+                self._redis = None
+
+    @property
+    def redis_enabled(self) -> bool:
+        return self._redis is not None
+
+    def allow(self, client_key: str) -> bool:
+        now = time.time()
+        window_start = now - 60.0
+        if self._redis is not None:
+            try:
+                rkey = f"alphashield:rl:{client_key}"
+                pipe = self._redis.pipeline()
+                pipe.zremrangebyscore(rkey, 0, window_start)
+                pipe.zcard(rkey)
+                pipe.zadd(rkey, {f"{now:.6f}": now})
+                pipe.expire(rkey, 65)
+                _, count, _, _ = pipe.execute()
+                return int(count) < self.rpm
+            except Exception as exc:
+                logger.debug("Redis rate-limiter fallback to local memory: %s", exc)
+
+        with self._lock:
+            q = self._buckets.setdefault(client_key, deque())
+            while q and q[0] < window_start:
+                q.popleft()
+            if len(q) >= self.rpm:
+                return False
+            q.append(now)
+            return True
+
+
+# ---------------------------------------------------------------------------
+# Request schemas
+# ---------------------------------------------------------------------------
+
+
+class AgentStreamRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=4000)
+    thread_id: str | None = Field(default=None, max_length=128)
+    role: str = Field(default="auditor", max_length=32)
+    require_approval: bool | None = Field(default=None)
+    history: list[dict[str, str]] = Field(default_factory=list)
+    control_code: str | None = Field(default=None, max_length=32)
+
+
+class AgentResumeRequest(BaseModel):
+    thread_id: str = Field(..., min_length=1, max_length=128)
+    approved: bool
+    reviewer: str = Field(default="Lead Auditor", min_length=1, max_length=128)
+    note: str = Field(default="", max_length=2000)
+    role: str = Field(default="auditor", max_length=32)
+
+
+class RagSearchRequest(BaseModel):
+    query: str = Field(..., min_length=1, max_length=2000)
+    mode: str = Field(default="hybrid_rerank")
+    top_k: int = Field(default=5, ge=1, le=20)
+    compare_all: bool = Field(default=False)
+
+
+# ---------------------------------------------------------------------------
+# App factory
+# ---------------------------------------------------------------------------
+
+
+def _sse_frame(payload: dict[str, Any]) -> str:
+    return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    auto_seed: bool = True,
+    web_root: Path | None = None,
+) -> FastAPI:
+    cfg = settings or Settings()
+    db = Database(cfg.sqlite_path)
+    rag = RAGEngine(db)
+    if auto_seed:
+        seed_database(db, rag)
+
+    llm = LLMClient(cfg)
+    ctx_mgr = ContextManager()
+    mcp = MCPServer(db, rag)
+    tracer = TraceRecorder(db, cfg)
+    runtime = AuditAgentRuntime(
+        settings=cfg,
+        db=db,
+        mcp_server=mcp,
+        llm_client=llm,
+        context_manager=ctx_mgr,
+        tracer=tracer,
+    )
+    limiter = RateLimiter(rpm=cfg.rate_limit_rpm, redis_url=cfg.redis_url)
+    llm_semaphore = asyncio.Semaphore(cfg.max_concurrent_llm)
+    static_root = (web_root or WEB_ROOT).resolve()
+    gzip_cache: dict[tuple[str, int], bytes] = {}
+
+    app = FastAPI(
+        title="AlphaShield GRC — AI Agent MVP",
+        version="0.2.0",
+        description=(
+            "KISS Compliance & NZ Tax/ISMS Audit Agent powered by LangGraph (StateGraph + "
+            "interrupt + SqliteSaver), Standard MCP JSON-RPC 2.0, SQLite FTS5 Hybrid + "
+            "Rerank RAG, Context Compaction, SSE Streaming, and 25-Case Golden Evaluation."
+        ),
+        docs_url="/api/docs",
+        redoc_url=None,
+        openapi_url="/api/openapi.json",
+    )
+
+    app.state.settings = cfg
+    app.state.db = db
+    app.state.rag = rag
+    app.state.llm = llm
+    app.state.mcp = mcp
+    app.state.tracer = tracer
+    app.state.runtime = runtime
+    app.state.limiter = limiter
+
+    @app.middleware("http")
+    async def security_and_rate_limit(request: Request, call_next: Any) -> Response:
+        path = request.url.path
+        is_api = path.startswith("/api") or path in ("/mcp", "/health")
+
+        if is_api and path != "/health":
+            client_ip = request.client.host if request.client else "local"
+            if not limiter.allow(client_ip):
+                return JSONResponse(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    content={"detail": "Rate limit exceeded. Retry shortly."},
+                    headers=API_SECURITY_HEADERS,
+                )
+
+        response: Response = await call_next(request)
+        if is_api and not path.startswith("/api/docs"):
+            for k, v in API_SECURITY_HEADERS.items():
+                response.headers.setdefault(k, v)
+        return response
+
+    # --- Health --------------------------------------------------------------
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        counts = db.counts()
+        return {
+            "status": "ok",
+            "llm_provider": cfg.llm_provider,
+            "model": cfg.effective_model,
+            "sqlite_path": cfg.sqlite_path,
+            "langgraph_checkpointer": "SqliteSaver",
+            "redis_enabled": limiter.redis_enabled,
+            "langfuse_enabled": bool(cfg.langfuse_public_key and cfg.langfuse_secret_key_value()),
+            "documents_count": counts["documents"],
+            "chunks_count": counts["chunks"],
+            "traces_count": counts["traces"],
+            "controls_count": counts["controls"],
+        }
+
+    # --- Agent Studio (SSE Streaming + LangGraph HITL Resume) ----------------
+
+    @app.post("/api/agent/stream")
+    async def agent_stream(payload: AgentStreamRequest) -> StreamingResponse:
+        async def _generate() -> AsyncIterator[str]:
+            async with llm_semaphore:
+                try:
+                    result = await asyncio.to_thread(
+                        runtime.run_turn,
+                        payload.query,
+                        thread_id=payload.thread_id,
+                        role=payload.role,
+                        history=payload.history,
+                        require_approval=payload.require_approval,
+                        control_code=payload.control_code,
+                    )
+                except Exception as exc:
+                    yield _sse_frame({"type": "error", "code": "AGENT_ERROR", "message": str(exc)})
+                    return
+
+            yield _sse_frame(
+                {
+                    "type": "start",
+                    "thread_id": result["thread_id"],
+                    "trace_id": result["trace_id"],
+                    "role": payload.role,
+                }
+            )
+
+            for ev in result.get("node_events", []):
+                yield _sse_frame({"type": "node", **ev})
+                await asyncio.sleep(0.01)
+
+            for mc in result.get("mcp_calls", []):
+                yield _sse_frame(
+                    {
+                        "type": "mcp_call",
+                        "tool": mc.get("tool"),
+                        "role": mc.get("role", payload.role),
+                        "allowed": bool(mc.get("ok", True)),
+                        "ok": bool(mc.get("ok", True)),
+                        "duration_ms": mc.get("latency_ms", 0.0),
+                        "args": mc.get("arguments", {}),
+                        "result_summary": mc.get("result_summary") or mc.get("error") or "ok",
+                        "error": mc.get("error"),
+                    }
+                )
+
+            if result.get("context_metrics"):
+                yield _sse_frame({"type": "context", **result["context_metrics"]})
+
+            answer_text = str(result.get("answer") or "")
+            if answer_text:
+                async for delta in llm.stream_text(answer_text):
+                    yield _sse_frame({"type": "token", "delta": delta})
+
+            if result.get("interrupted") and result.get("interrupt_payload"):
+                yield _sse_frame(
+                    {
+                        "type": "interrupt",
+                        "thread_id": result["thread_id"],
+                        "trace_id": result["trace_id"],
+                        "control_code": result.get("control_code"),
+                        "proposed_posture": result.get("proposed_posture"),
+                        "citations": result.get("citations", []),
+                        "prompt_injection_detected": result.get("prompt_injection_detected", False),
+                        "interrupt_payload": result["interrupt_payload"],
+                    }
+                )
+            else:
+                yield _sse_frame(
+                    {
+                        "type": "done",
+                        "thread_id": result["thread_id"],
+                        "trace_id": result["trace_id"],
+                        "answer": answer_text,
+                        "status": result["status"],
+                        "posture": result["proposed_posture"],
+                        "proposed_posture": result["proposed_posture"],
+                        "dashboard_posture": result["dashboard_posture"],
+                        "control_code": result.get("control_code"),
+                        "prompt_injection_detected": result.get("prompt_injection_detected", False),
+                        "citations": result.get("citations", []),
+                        "critic_passed": result.get("critic_passed", True),
+                        "critic_feedback": result.get("critic_feedback", ""),
+                        "retry_count": result.get("retry_count", 0),
+                        "total_tokens": result.get("total_tokens", 0),
+                        "estimated_cost_usd": result.get("estimated_cost_usd", 0.0),
+                        "latency_ms": result.get("latency_ms", 0.0),
+                    }
+                )
+
+        return StreamingResponse(
+            _generate(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
+
+    @app.post("/api/agent/resume")
+    async def agent_resume(payload: AgentResumeRequest) -> dict[str, Any]:
+        try:
+            res = await asyncio.to_thread(
+                runtime.resume_thread,
+                payload.thread_id,
+                approved=payload.approved,
+                reviewer=payload.reviewer,
+                note=payload.note,
+                role=payload.role,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if res.get("status") == "permission_denied":
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"RBAC PERMISSION_DENIED: role '{payload.role}' cannot invoke high-risk "
+                    "MCP tool 'record_audit_decision'. Switch to 'auditor' role."
+                ),
+            )
+        return res
+
+    @app.get("/api/agent/threads")
+    def list_agent_threads(limit: int = 30) -> dict[str, Any]:
+        items = db.list_agent_threads(limit=max(1, min(100, limit)))
+        return {"items": items, "total": len(items)}
+
+    # --- Documents & RAG / Rerank Lab ----------------------------------------
+
+    @app.get("/api/documents")
+    def list_documents() -> dict[str, Any]:
+        items = db.list_documents()
+        return {"items": items, "total": len(items)}
+
+    @app.get("/api/documents/{doc_id}/chunks")
+    def list_document_chunks(doc_id: str) -> dict[str, Any]:
+        doc = db.get_document(doc_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
+        chunks = db.get_chunks_by_doc(doc_id)
+        items = [
+            {
+                "id": c.get("chunk_id") or c.get("id"),
+                "chunk_id": c.get("chunk_id") or c.get("id"),
+                "chunk_index": c["chunk_index"],
+                "locator": c["locator"],
+                "content": c["content"],
+                "token_count": c["token_count"],
+            }
+            for c in chunks
+        ]
+        return {
+            "document_id": doc_id,
+            "document": doc,
+            "chunks": items,
+            "items": items,
+            "total": len(items),
+        }
+
+    @app.post("/api/documents/upload", status_code=status.HTTP_201_CREATED)
+    async def upload_document(request: Request) -> dict[str, Any]:
+        ctype = (request.headers.get("content-type") or "").lower()
+        chunk_size = 450
+        chunk_overlap = 80
+        doc_type = "evidence"
+        title = ""
+        filename = "uploaded.md"
+        raw_bytes: bytes | None = None
+        text_content: str | None = None
+
+        if "multipart/form-data" in ctype:
+            form = await request.form()
+            title = str(form.get("title") or "").strip()
+            doc_type = str(form.get("doc_type") or "evidence").strip() or "evidence"
+            chunk_size = max(120, min(2000, int(form.get("chunk_size") or 450)))
+            chunk_overlap = max(0, min(400, int(form.get("chunk_overlap") or 80)))
+            upload = form.get("file")
+            if upload is not None and hasattr(upload, "read"):
+                filename = str(getattr(upload, "filename", "") or "uploaded.md")
+                raw_bytes = await upload.read()
+                if len(raw_bytes) > 15 * 1024 * 1024:
+                    raise HTTPException(status_code=413, detail="File exceeds 15 MB MVP limit.")
+            elif form.get("content"):
+                text_content = str(form.get("content"))
+                filename = f"{(title or 'pasted').lower().replace(' ', '-')[:40]}.md"
+            else:
+                raise HTTPException(status_code=400, detail="Provide 'file' or 'content'.")
+        else:
+            body = await request.json()
+            title = str(body.get("title") or "").strip()
+            filename = str(body.get("filename") or "uploaded.md").strip()
+            doc_type = str(body.get("doc_type") or "evidence").strip() or "evidence"
+            chunk_size = max(120, min(2000, int(body.get("chunk_size") or 450)))
+            chunk_overlap = max(0, min(400, int(body.get("chunk_overlap") or 80)))
+            text_content = str(body.get("content") or "")
+            if not text_content.strip():
+                raise HTTPException(status_code=400, detail="'content' must not be empty.")
+
+        if not title:
+            title = Path(filename).stem.replace("-", " ").replace("_", " ").title() or "Uploaded"
+
+        if Path(filename).suffix.lower() not in ALLOWED_UPLOAD_EXTS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unsupported file extension. Allowed: {sorted(ALLOWED_UPLOAD_EXTS)}",
+            )
+
+        content_bytes = raw_bytes if raw_bytes is not None else (text_content or "").encode("utf-8")
+        doc_id = f"DOC-{uuid.uuid4().hex[:8].upper()}"
+
+        try:
+            doc = rag.ingest_document(
+                doc_id=doc_id,
+                title=title,
+                filename=filename,
+                content_bytes=content_bytes,
+                doc_type=doc_type,
+                chunk_size=chunk_size,
+                chunk_overlap=chunk_overlap,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        return {"document": doc, "chunks_created": doc["chunk_count"]}
+
+    @app.post("/api/rag/search")
+    def rag_search(payload: RagSearchRequest) -> dict[str, Any]:
+        valid_modes = {"bm25", "dense", "hybrid_rrf", "hybrid_rerank"}
+        if payload.mode not in valid_modes:
+            raise HTTPException(
+                status_code=422, detail=f"Invalid mode. Allowed: {sorted(valid_modes)}"
+            )
+        return rag.search(
+            payload.query,
+            mode=payload.mode,
+            top_k=payload.top_k,
+            compare_all=payload.compare_all,
+        )
+
+    # --- Golden 25-Case Eval & Bad Cases -------------------------------------
+
+    @app.post("/api/eval/run")
+    async def eval_run() -> dict[str, Any]:
+        return await asyncio.to_thread(run_golden_eval, db, rag, runtime)
+
+    @app.get("/api/eval/latest")
+    def eval_latest() -> dict[str, Any]:
+        latest = db.get_latest_eval_run()
+        if latest is None:
+            return {"run": None}
+        return latest
+
+    # --- Traces & MCP JSON-RPC 2.0 -------------------------------------------
+
+    @app.get("/api/traces")
+    def get_traces(limit: int = 30) -> dict[str, Any]:
+        data = tracer.list_traces(limit=max(1, min(100, limit)))
+        return {
+            "items": data["traces"],
+            "traces": data["traces"],
+            "summary": data["summary"],
+            "totals": data["summary"],
+        }
+
+    @app.post("/mcp")
+    @app.post("/api/mcp")
+    async def mcp_jsonrpc(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception:
+            return JSONResponse(
+                content={
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": "Invalid JSON body"},
+                },
+                status_code=200,
+            )
+        if not isinstance(payload, dict):
+            return JSONResponse(
+                content={
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32600, "message": "JSON-RPC payload must be an object"},
+                },
+                status_code=200,
+            )
+        return JSONResponse(content=mcp.handle_jsonrpc(payload), status_code=200)
+
+    # --- Hardened Static Web UI (Single-Port Serving) ------------------------
+
+    def _serve_static(rel_path: str, request: Request) -> Response:
+        clean = rel_path.lstrip("/") or "index.html"
+        if clean == "favicon.ico" and not (static_root / "favicon.ico").exists():
+            return Response(status_code=204, headers=UI_SECURITY_HEADERS)
+        parts = Path(clean).parts
+        if any(p in ("..", ".") or p.startswith(".") or p == "__pycache__" for p in parts):
+            raise HTTPException(status_code=404, detail="Not found")
+        target = (static_root / clean).resolve()
+        if not target.is_relative_to(static_root) or not target.is_file():
+            raise HTTPException(status_code=404, detail="Not found")
+        if target.suffix.lower() not in ALLOWED_STATIC_EXTS:
+            raise HTTPException(status_code=404, detail="Not found")
+
+        stat = target.stat()
+        etag = f'W/"{stat.st_mtime_ns}-{stat.st_size}"'
+        cache_ctrl = (
+            "no-cache"
+            if target.suffix.lower() == ".html"
+            else "public, max-age=60, must-revalidate"
+        )
+        headers = {
+            **UI_SECURITY_HEADERS,
+            "ETag": etag,
+            "Cache-Control": cache_ctrl,
+            "Vary": "Accept-Encoding",
+        }
+
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers=headers)
+
+        raw = target.read_bytes()
+        mime, _ = mimetypes.guess_type(target.name)
+        media = mime or "application/octet-stream"
+        if media.startswith("text/") or media in ("application/javascript", "application/json"):
+            media = f"{media}; charset=utf-8"
+
+        accept_enc = (request.headers.get("accept-encoding") or "").lower()
+        if "gzip" in accept_enc and len(raw) >= 512:
+            ckey = (str(target), stat.st_mtime_ns)
+            body = gzip_cache.get(ckey)
+            if body is None:
+                body = gzip.compress(raw, compresslevel=5)
+                if len(gzip_cache) > 32:
+                    gzip_cache.clear()
+                gzip_cache[ckey] = body
+            headers["Content-Encoding"] = "gzip"
+            return Response(content=body, media_type=media, headers=headers)
+
+        return Response(content=raw, media_type=media, headers=headers)
+
+    @app.get("/", include_in_schema=False)
+    def serve_index(request: Request) -> Response:
+        return _serve_static("index.html", request)
+
+    @app.get("/{asset_path:path}", include_in_schema=False)
+    def serve_asset(asset_path: str, request: Request) -> Response:
+        if asset_path.startswith(("api/", "mcp")):
+            raise HTTPException(status_code=404, detail="Not found")
+        return _serve_static(asset_path, request)
+
+    return app
+
+
+app = create_app()

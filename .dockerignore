@@ -1,0 +1,68 @@
+# AlphaShield GRC — Docker Build Context Exclusions (Sprint A0-R1.1 Section 14.1)
+# Prevent secrets, local environment files, volumes, git history, caches, and model weights
+# from entering the Docker build context or image layers.
+
+# Environment files (exclude all .env* except .env.example)
+.env
+.env.*
+!.env.example
+
+# Git repository metadata and local owner notes
+.git/
+.gitignore
+.gitattributes
+localMEMO*
+
+# Virtual environments, Python bytecode, and tool caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+test-results/
+dist/
+build/
+*.egg-info/
+
+# Local PostgreSQL data, object storage volumes, uploads, evidence, and logs
+pgdata/
+storage/
+storage_data/
+uploads/
+.data/
+data/
+evidence/
+logs/
+*.log
+tmp/
+
+# Local LLM model weights, checkpoints, and temporary archives/bundles
+models/
+*.gguf
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.tar
+*.tar.gz
+*.tgz
+*.zip
+*.patch
+*.bundle
+
+# Private keys, certificates, and credential stores
+secrets/
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.jks

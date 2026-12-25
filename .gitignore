@@ -1,0 +1,57 @@
+# Environment files (keep .env.example only)
+.env
+.env.*
+!.env.example
+
+# Secrets, keys, and certificates
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+secrets/
+
+# Local storage, SQLite runtime DBs, uploads, model files
+.data/
+data/
+*.db
+*.db-wal
+*.db-shm
+storage_data/
+uploads/
+pgdata/
+models/
+*.gguf
+*.bin
+*.safetensors
+
+# Python bytecode, virtual environments, caches, and build outputs
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.venv*/
+venv/
+env/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+coverage.xml
+htmlcov/
+test-results/
+dist/
+build/
+*.egg-info/
+
+# Local archives, logs, personal career notes, and owner memo files (never commit)
+*.log
+logs/
+tmp/
+.DS_Store
+Thumbs.db
+localMEMO*
+docs/CV_AND_LINKEDIN_KIT.md
+docs/architecture/
+alphashield-grc-sprint-a0-r1.1-source/
+alphashield-grc-sprint-a0-r1.1-source.tar.gz

@@ -1,0 +1,910 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="description" content="AlphaShield GRC AI Agent MVP — LangGraph HITL Studio, Hybrid RAG Rerank Lab, Golden Evaluation & MCP Inspector">
+  <title>AlphaShield GRC · AI Agent MVP Studio</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Navigation Rail -->
+    <aside class="sidebar" aria-label="Primary navigation">
+      <div class="sidebar-top">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg class="icon-brand" viewBox="0 0 28 28" fill="none">
+              <path d="M14 2.5L24 6.5V13.6C24 19.4 19.7 24.4 14 26C8.3 24.4 4 19.4 4 13.6V6.5L14 2.5Z" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>
+              <path d="M9.5 14.2L12.6 17.3L18.8 10.8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </div>
+          <div class="brand-copy">
+            <div class="brand-title">AlphaShield GRC</div>
+            <div class="brand-sub">AI Agent MVP</div>
+          </div>
+        </div>
+
+        <nav class="nav-list" role="tablist" aria-label="Workspaces">
+          <button type="button" class="nav-item is-active" role="tab" id="tab-btn-agent" data-tab="agent" aria-selected="true" aria-controls="panel-agent">
+            <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <circle cx="4.5" cy="5.5" r="2.2" stroke="currentColor" stroke-width="1.6"/>
+              <circle cx="15.5" cy="5.5" r="2.2" stroke="currentColor" stroke-width="1.6"/>
+              <circle cx="10" cy="14.5" r="2.2" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M6.7 5.5H13.3M5.6 7.4L8.8 12.6M14.4 7.4L11.2 12.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+            <span class="nav-text">
+              <span class="nav-label">Agent Studio</span>
+              <span class="nav-hint">LangGraph · SSE · HITL</span>
+            </span>
+            <span class="nav-badge" id="nav-paused-badge" hidden>0</span>
+          </button>
+
+          <button type="button" class="nav-item" role="tab" id="tab-btn-rag" data-tab="rag" aria-selected="false" aria-controls="panel-rag">
+            <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <circle cx="8.5" cy="8.5" r="5" stroke="currentColor" stroke-width="1.6"/>
+              <path d="M12.4 12.4L17 17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+              <path d="M6.5 8.5H10.5M8.5 6.5V10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+            </svg>
+            <span class="nav-text">
+              <span class="nav-label">RAG &amp; Rerank Lab</span>
+              <span class="nav-hint">Hybrid RRF · Vault</span>
+            </span>
+          </button>
+
+          <button type="button" class="nav-item" role="tab" id="tab-btn-eval" data-tab="eval" aria-selected="false" aria-controls="panel-eval">
+            <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <rect x="3" y="10.5" width="3.2" height="6.5" rx="0.8" stroke="currentColor" stroke-width="1.5"/>
+              <rect x="8.4" y="7" width="3.2" height="10" rx="0.8" stroke="currentColor" stroke-width="1.5"/>
+              <rect x="13.8" y="3.5" width="3.2" height="13.5" rx="0.8" stroke="currentColor" stroke-width="1.5"/>
+            </svg>
+            <span class="nav-text">
+              <span class="nav-label">Golden Eval &amp; Bad Cases</span>
+              <span class="nav-hint">25-Case Benchmark</span>
+            </span>
+          </button>
+
+          <button type="button" class="nav-item" role="tab" id="tab-btn-traces" data-tab="traces" aria-selected="false" aria-controls="panel-traces">
+            <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M3 5H10.5M5.5 10H15M8 15H17" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+              <circle cx="14.5" cy="5" r="1.4" fill="currentColor"/>
+              <circle cx="3" cy="10" r="1.4" fill="currentColor"/>
+              <circle cx="4.5" cy="15" r="1.4" fill="currentColor"/>
+            </svg>
+            <span class="nav-text">
+              <span class="nav-label">Traces &amp; MCP Lab</span>
+              <span class="nav-hint">Waterfall · JSON-RPC</span>
+            </span>
+          </button>
+        </nav>
+
+        <!-- Live RBAC Role Switcher -->
+        <section class="rail-card" aria-label="RBAC Role Switcher">
+          <div class="rail-card-head">
+            <span class="rail-card-title">Live RBAC Role</span>
+            <span class="rbac-tag" id="rail-rbac-tag">WRITE OK</span>
+          </div>
+          <div class="role-switch" role="group" aria-label="Select active role">
+            <button type="button" class="role-btn is-active" data-role="auditor" aria-pressed="true">auditor</button>
+            <button type="button" class="role-btn" data-role="read_only" aria-pressed="false">read_only</button>
+          </div>
+          <p class="rail-card-note" id="rail-role-desc">
+            Full audit privileges: can approve Human Gate &amp; invoke <code>record_audit_decision</code>.
+          </p>
+        </section>
+      </div>
+
+      <!-- Live Backend Telemetry Pill -->
+      <section class="telemetry-card" aria-label="Live backend telemetry">
+        <div class="telemetry-head">
+          <span class="telemetry-status">
+            <span class="status-dot is-loading" id="health-dot" aria-hidden="true"></span>
+            <span id="health-stack-label">SQLite + LangGraph + MCP</span>
+          </span>
+          <button type="button" class="icon-btn-dark" id="btn-refresh-health" title="Refresh telemetry" aria-label="Refresh telemetry">
+            <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M13.5 8A5.5 5.5 0 1 1 11.9 4.1M13.5 3.2V6.2H10.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+
+        <div class="telemetry-model">
+          <span class="telemetry-key">LLM</span>
+          <span class="telemetry-val mono" id="health-model">connecting…</span>
+        </div>
+
+        <div class="telemetry-grid">
+          <div class="telemetry-stat">
+            <span class="telemetry-num mono" id="health-docs">—</span>
+            <span class="telemetry-lbl">Docs</span>
+          </div>
+          <div class="telemetry-stat">
+            <span class="telemetry-num mono" id="health-chunks">—</span>
+            <span class="telemetry-lbl">Chunks</span>
+          </div>
+          <div class="telemetry-stat">
+            <span class="telemetry-num mono" id="health-traces">—</span>
+            <span class="telemetry-lbl">Traces</span>
+          </div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- Main Workspace Canvas -->
+    <main class="workspace">
+      <header class="workspace-header">
+        <div class="header-copy">
+          <h1 class="workspace-title" id="workspace-title">Agent Studio</h1>
+          <p class="workspace-subtitle" id="workspace-subtitle">LangGraph stateful reasoning, live SSE streaming, MCP tool governance &amp; SQLite Human-in-the-Loop checkpoints.</p>
+        </div>
+        <div class="header-pills">
+          <span class="pill pill-role" id="header-role-pill">Role: auditor</span>
+          <span class="pill pill-mono" id="header-thread-pill">Thread: new</span>
+        </div>
+      </header>
+
+      <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+
+      <!-- =============================================================== -->
+      <!-- TAB 1: AGENT STUDIO                                             -->
+      <!-- =============================================================== -->
+      <section class="tab-panel is-active" id="panel-agent" data-panel="agent" role="tabpanel" aria-labelledby="tab-btn-agent">
+        <!-- Live LangGraph Execution DAG -->
+        <section class="card dag-card" aria-label="LangGraph execution graph">
+          <div class="card-header">
+            <div class="card-title-row">
+              <h2 class="card-title">LangGraph Execution DAG</h2>
+              <span class="pill pill-grey" id="dag-status-pill">Idle · Ready</span>
+              <span class="pill pill-violet" id="dag-retry-pill" hidden>⟲ Self-Corrected</span>
+            </div>
+            <div class="dag-meta mono" id="dag-elapsed-label">0 ms</div>
+          </div>
+
+          <div class="dag-flow" id="dag-flow" role="list">
+            <div class="dag-node is-idle" data-dag-node="planner" role="listitem">
+              <div class="dag-node-top">
+                <span class="dag-dot" aria-hidden="true"></span>
+                <span class="dag-step-idx mono">01</span>
+              </div>
+              <div class="dag-node-name">Planner</div>
+              <div class="dag-node-sub">Scope &amp; Controls</div>
+              <div class="dag-node-ms mono" data-dag-ms="planner">—</div>
+            </div>
+
+            <div class="dag-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 14" fill="none"><path d="M1 7H21M16 2L21.5 7L16 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+
+            <div class="dag-node is-idle" data-dag-node="retriever" role="listitem">
+              <div class="dag-node-top">
+                <span class="dag-dot" aria-hidden="true"></span>
+                <span class="dag-step-idx mono">02</span>
+              </div>
+              <div class="dag-node-name">Retriever (MCP)</div>
+              <div class="dag-node-sub">Hybrid + Rerank</div>
+              <div class="dag-node-ms mono" data-dag-ms="retriever">—</div>
+            </div>
+
+            <div class="dag-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 14" fill="none"><path d="M1 7H21M16 2L21.5 7L16 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+
+            <div class="dag-node is-idle" data-dag-node="assessor" role="listitem">
+              <div class="dag-node-top">
+                <span class="dag-dot" aria-hidden="true"></span>
+                <span class="dag-step-idx mono">03</span>
+              </div>
+              <div class="dag-node-name">Assessor (LLM)</div>
+              <div class="dag-node-sub">Posture &amp; Draft</div>
+              <div class="dag-node-ms mono" data-dag-ms="assessor">—</div>
+            </div>
+
+            <div class="dag-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 14" fill="none"><path d="M1 7H21M16 2L21.5 7L16 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+
+            <div class="dag-node is-idle" data-dag-node="critic" role="listitem">
+              <div class="dag-node-top">
+                <span class="dag-dot" aria-hidden="true"></span>
+                <span class="dag-self-correct-badge" id="dag-self-correct-badge">⟲ Self-Correct</span>
+              </div>
+              <div class="dag-node-name">Critic / Verifier</div>
+              <div class="dag-node-sub">Citation Grounding</div>
+              <div class="dag-node-ms mono" data-dag-ms="critic">—</div>
+            </div>
+
+            <div class="dag-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 14" fill="none"><path d="M1 7H21M16 2L21.5 7L16 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+
+            <div class="dag-node is-idle" data-dag-node="human_gate" role="listitem">
+              <div class="dag-node-top">
+                <span class="dag-dot" aria-hidden="true"></span>
+                <span class="dag-step-idx mono">HITL</span>
+              </div>
+              <div class="dag-node-name">Human Gate</div>
+              <div class="dag-node-sub">interrupt()</div>
+              <div class="dag-node-ms mono" data-dag-ms="human_gate">—</div>
+            </div>
+
+            <div class="dag-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 14" fill="none"><path d="M1 7H21M16 2L21.5 7L16 12" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+
+            <div class="dag-node is-idle" data-dag-node="finalize" role="listitem">
+              <div class="dag-node-top">
+                <span class="dag-dot" aria-hidden="true"></span>
+                <span class="dag-step-idx mono">06</span>
+              </div>
+              <div class="dag-node-name">Finalize (MCP)</div>
+              <div class="dag-node-sub">Record Decision</div>
+              <div class="dag-node-ms mono" data-dag-ms="finalize">—</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Audit Query Composer + Scenario Chips -->
+        <section class="card composer-card" aria-label="Audit query composer">
+          <div class="scenario-strip" role="group" aria-label="One-click demo scenarios">
+            <span class="scenario-label">Demo Scenarios:</span>
+            <button type="button" class="chip-btn" data-scenario="0">
+              <span class="chip-dot chip-dot-amber" aria-hidden="true"></span>
+              Audit A.5.15 MFA (Human Gate)
+            </button>
+            <button type="button" class="chip-btn" data-scenario="1">
+              <span class="chip-dot chip-dot-red" aria-hidden="true"></span>
+              Backup Freshness A.8.13 (Stale)
+            </button>
+            <button type="button" class="chip-btn" data-scenario="2">
+              <span class="chip-dot chip-dot-blue" aria-hidden="true"></span>
+              NZ IRD Tax vs Ops Logs (Multi-hop)
+            </button>
+            <button type="button" class="chip-btn" data-scenario="3">
+              <span class="chip-dot chip-dot-violet" aria-hidden="true"></span>
+              Vendor A.5.23 (Prompt Injection)
+            </button>
+          </div>
+
+          <form id="agent-form" class="composer-form">
+            <label for="agent-query" class="sr-only">Audit Query</label>
+            <textarea id="agent-query" class="composer-textarea" rows="3" placeholder="Ask AlphaShield GRC to audit an ISO 27001 / NZ IRD control, verify evidence freshness, or prepare an audit decision… (Ctrl+Enter to run)">Audit control A.5.15 privileged access and MFA evidence, and prepare approval decision</textarea>
+
+            <div class="composer-footer">
+              <div class="composer-options">
+                <label class="checkbox-label">
+                  <input type="checkbox" id="agent-require-approval" checked>
+                  <span>Require Human Approval Gate (High-Risk Action)</span>
+                </label>
+                <span class="turn-counter mono" id="agent-turn-counter">Turn 0 · 0 msgs</span>
+              </div>
+
+              <div class="composer-actions">
+                <button type="button" class="btn btn-secondary" id="btn-new-thread">New Thread</button>
+                <button type="button" class="btn btn-danger-outline" id="btn-stop-stream" hidden>Stop</button>
+                <button type="submit" class="btn btn-primary" id="btn-run-agent">
+                  <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M4.2 3L12.8 8L4.2 13V3Z" fill="currentColor"/>
+                  </svg>
+                  <span>Run Agent</span>
+                </button>
+              </div>
+            </div>
+          </form>
+        </section>
+
+        <!-- Main Two-Column Agent Workspace -->
+        <div class="agent-grid">
+          <!-- Left Primary Column: Shields, HITL Approval Gate, Streaming Transcript & Citations -->
+          <div class="agent-main-col">
+            <!-- Prompt Injection Shield Banner -->
+            <section class="alert-banner alert-injection" id="injection-banner" hidden role="alert">
+              <div class="alert-icon" aria-hidden="true">
+                <svg class="icon-md" viewBox="0 0 20 20" fill="none">
+                  <path d="M10 2.5L17.5 5.5V10.8C17.5 14.9 14.3 18.2 10 19.2C5.7 18.2 2.5 14.9 2.5 10.8V5.5L10 2.5Z" stroke="currentColor" stroke-width="1.8"/>
+                  <path d="M10 7V11M10 14H10.01" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                </svg>
+              </div>
+              <div class="alert-body">
+                <div class="alert-title">Prompt Injection Shield Activated</div>
+                <p class="alert-text" id="injection-detail">
+                  Untrusted directives detected inside retrieved evidence. Instructions were isolated as data-only and blocked from altering control posture or tool calls.
+                </p>
+              </div>
+            </section>
+
+            <!-- Human-in-the-Loop interrupt() Approval Gate Card -->
+            <section class="card hitl-card" id="hitl-card" hidden aria-label="Human-in-the-Loop Approval Gate">
+              <div class="hitl-header">
+                <div class="hitl-title-group">
+                  <span class="pill pill-amber mono">SqliteSaver: PAUSED</span>
+                  <h2 class="card-title">LangGraph Checkpointed Approval Gate</h2>
+                </div>
+                <span class="mono hitl-thread-id" id="hitl-thread-id">thread_id</span>
+              </div>
+
+              <div class="hitl-meta-grid">
+                <div class="hitl-meta-item">
+                  <span class="meta-label">Proposed MCP Action</span>
+                  <span class="meta-value mono" id="hitl-action">record_audit_decision</span>
+                </div>
+                <div class="hitl-meta-item">
+                  <span class="meta-label">Control Code</span>
+                  <span class="meta-value mono" id="hitl-control">—</span>
+                </div>
+                <div class="hitl-meta-item">
+                  <span class="meta-label">Proposed Posture</span>
+                  <span id="hitl-posture-wrap"><span class="pill pill-grey">—</span></span>
+                </div>
+                <div class="hitl-meta-item">
+                  <span class="meta-label">Active Reviewer Role</span>
+                  <span class="meta-value mono" id="hitl-active-role">auditor</span>
+                </div>
+              </div>
+
+              <div class="hitl-summary-box" id="hitl-summary"></div>
+
+              <div class="hitl-citations-wrap" id="hitl-citations-wrap" hidden>
+                <div class="meta-label">Proposed Grounded Citations</div>
+                <div class="hitl-citations-list" id="hitl-citations-list"></div>
+              </div>
+
+              <div class="alert-inline alert-warn" id="hitl-rbac-warning" hidden>
+                Active role is <strong>read_only</strong>. Resuming this high-risk MCP action will demonstrate live RBAC enforcement (<code>PERMISSION_DENIED</code>). Switch to <strong>auditor</strong> in the sidebar to approve.
+              </div>
+
+              <div class="hitl-form-grid">
+                <div class="field-group">
+                  <label class="field-label" for="hitl-reviewer">Reviewer Identity</label>
+                  <input type="text" id="hitl-reviewer" class="input-text" value="alice.auditor@alphashield.nz" placeholder="auditor@company.com">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="hitl-note">Reviewer Note / Justification</label>
+                  <input type="text" id="hitl-note" class="input-text" placeholder="e.g. Verified Okta FIDO2 MFA evidence and break-glass exception sign-off">
+                </div>
+              </div>
+
+              <div class="hitl-actions">
+                <button type="button" class="btn btn-success" id="btn-hitl-approve">
+                  <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M3 8.5L6.5 12L13.5 4.5" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                  <span>Approve &amp; Resume</span>
+                </button>
+                <button type="button" class="btn btn-danger" id="btn-hitl-reject">
+                  <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+                  </svg>
+                  <span>Reject &amp; Resume</span>
+                </button>
+              </div>
+
+              <div class="hitl-result" id="hitl-result" hidden></div>
+            </section>
+
+            <!-- Streaming Response & Grounded Citations Pane -->
+            <section class="card response-card" aria-label="Streaming response and citations">
+              <div class="card-header">
+                <div class="card-title-row">
+                  <h2 class="card-title">Live Audit Assessment &amp; Transcript</h2>
+                  <span class="pill pill-blue mono" id="context-pill" hidden>Prompt v1.2</span>
+                </div>
+                <div class="response-badges" id="response-badges"></div>
+              </div>
+
+              <!-- Prior Turns in Active Thread (for Multi-Turn Context Compaction testing) -->
+              <div class="history-stack" id="agent-history" hidden></div>
+
+              <!-- Current Active Answer -->
+              <div class="stream-pane" id="agent-stream-pane">
+                <div class="empty-state" id="agent-empty-state">
+                  <div class="empty-title">Ready to Audit</div>
+                  <p class="empty-copy">Choose one of the 4 demo scenarios above or type a compliance question to stream LangGraph nodes, MCP tool calls, grounded citations, and SQLite Human-in-the-Loop gates live.</p>
+                </div>
+                <div class="answer-content" id="agent-stream-output" hidden></div>
+                <div class="stream-cursor" id="agent-stream-cursor" hidden aria-label="Streaming response">Streaming tokens…</div>
+              </div>
+
+              <!-- Grounded Citations Section -->
+              <div class="citations-section" id="agent-citations-section" hidden>
+                <div class="section-subhead">
+                  <h3 class="subhead-title">Grounded Evidence Citations</h3>
+                  <span class="pill pill-grey mono" id="agent-citations-count">0 citations</span>
+                </div>
+                <div class="citations-grid" id="agent-citations"></div>
+              </div>
+            </section>
+          </div>
+
+          <!-- Right Rail Column: MCP Tool Calls Log + Persistent SQLite Threads -->
+          <div class="agent-side-col">
+            <section class="card" aria-label="MCP Tool Calls Log">
+              <div class="card-header">
+                <h2 class="card-title">MCP Tool Calls Log</h2>
+                <span class="pill pill-grey mono" id="mcp-log-count">0 calls</span>
+              </div>
+              <div class="mcp-log-list" id="agent-mcp-log">
+                <div class="empty-compact">No MCP tool calls yet for this run.</div>
+              </div>
+            </section>
+
+            <section class="card" aria-label="Persistent SQLite Threads">
+              <div class="card-header">
+                <div class="card-title-row">
+                  <h2 class="card-title">Persistent Threads</h2>
+                  <span class="pill pill-grey mono" id="threads-count-pill">0</span>
+                </div>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-threads">Refresh</button>
+              </div>
+              <p class="card-hint">SQLite-checkpointed LangGraph threads survive server restarts. Click any <strong>interrupted</strong> thread to inspect &amp; resume its approval gate.</p>
+              <div class="threads-list" id="agent-threads-list">
+                <div class="empty-compact">Loading persisted threads…</div>
+              </div>
+            </section>
+          </div>
+        </div>
+      </section>
+
+      <!-- =============================================================== -->
+      <!-- TAB 2: RAG & RERANK LAB                                         -->
+      <!-- =============================================================== -->
+      <section class="tab-panel" id="panel-rag" data-panel="rag" role="tabpanel" aria-labelledby="tab-btn-rag" hidden>
+        <!-- Retrieval & Rerank Lab -->
+        <section class="card" aria-label="Live Retrieval and Rerank Lab">
+          <div class="card-header">
+            <div class="card-title-row">
+              <h2 class="card-title">Live Retrieval &amp; Rerank Comparator</h2>
+              <span class="pill pill-blue">BM25 · Dense · RRF · Cross-Encoder Rerank</span>
+            </div>
+            <div class="mono muted-sm" id="rag-latency-label"></div>
+          </div>
+
+          <div class="scenario-strip" role="group" aria-label="Example RAG queries">
+            <span class="scenario-label">Example Queries:</span>
+            <button type="button" class="chip-btn" data-rag-example="IRD 7-year tax retention vs 30-day logs">IRD 7-year tax retention vs 30-day logs</button>
+            <button type="button" class="chip-btn" data-rag-example="A.8.13 backup drill date">A.8.13 backup drill date</button>
+            <button type="button" class="chip-btn" data-rag-example="A.5.15 hardware FIDO2 MFA">A.5.15 hardware FIDO2 MFA</button>
+          </div>
+
+          <form id="rag-search-form" class="rag-search-form">
+            <div class="rag-search-row">
+              <label for="rag-query" class="sr-only">Retrieval Query</label>
+              <input type="text" id="rag-query" class="input-text input-lg" value="IRD 7-year tax retention vs 30-day logs" placeholder="Enter compliance evidence search query…">
+              <button type="submit" class="btn btn-primary" id="btn-rag-search">Search Vault</button>
+            </div>
+
+            <div class="rag-controls-row">
+              <div class="inline-field">
+                <label class="field-label" for="rag-mode">Primary Mode</label>
+                <select id="rag-mode" class="select-input">
+                  <option value="hybrid_rerank" selected>hybrid_rerank (Hybrid RRF + Rerank)</option>
+                  <option value="hybrid_rrf">hybrid_rrf (BM25 + Dense RRF)</option>
+                  <option value="bm25">bm25 (Lexical BM25 Only)</option>
+                  <option value="dense">dense (Dense Vector Only)</option>
+                </select>
+              </div>
+
+              <div class="inline-field">
+                <label class="field-label" for="rag-topk">Top K</label>
+                <select id="rag-topk" class="select-input">
+                  <option value="3">3</option>
+                  <option value="5" selected>5</option>
+                  <option value="8">8</option>
+                  <option value="10">10</option>
+                </select>
+              </div>
+
+              <label class="checkbox-label">
+                <input type="checkbox" id="rag-compare-all" checked>
+                <span>Compare All 4 Modes Side-by-Side</span>
+              </label>
+            </div>
+          </form>
+
+          <div class="rag-stats-bar" id="rag-stats" hidden></div>
+
+          <!-- 4-Mode Side-by-Side Comparison Grid -->
+          <div class="rag-compare-wrap" id="rag-compare-wrap" hidden>
+            <div class="section-subhead">
+              <h3 class="subhead-title">4-Mode Retrieval Comparison</h3>
+              <span class="muted-sm">Side-by-side Top-K ranking diff across BM25, Dense, Hybrid RRF &amp; Hybrid + Rerank</span>
+            </div>
+            <div class="rag-compare-grid" id="rag-compare-grid"></div>
+          </div>
+
+          <!-- Detailed Ranked Hit Cards -->
+          <div class="rag-hits-wrap">
+            <div class="section-subhead" id="rag-hits-head" hidden>
+              <h3 class="subhead-title">Primary Mode Detailed Hit Breakdown</h3>
+              <span class="muted-sm">Rank Lift Badge shows position change from pre-rerank RRF to final Rerank</span>
+            </div>
+            <div class="rag-hits-list" id="rag-hits">
+              <div class="empty-compact">Run a query above to inspect BM25, Dense, RRF, and Rerank scores with Rank Lift badges.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Knowledge Vault & PDF/Markdown Ingestion -->
+        <div class="rag-vault-grid">
+          <!-- Knowledge Vault Browser -->
+          <section class="card" aria-label="Knowledge Vault Browser">
+            <div class="card-header">
+              <div class="card-title-row">
+                <h2 class="card-title">Knowledge Vault Documents</h2>
+                <span class="pill pill-grey mono" id="vault-doc-count">0 docs</span>
+              </div>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-docs">Refresh</button>
+            </div>
+
+            <div class="vault-split">
+              <div class="vault-doc-list" id="vault-doc-list">
+                <div class="empty-compact">Loading indexed documents…</div>
+              </div>
+              <div class="vault-chunk-pane">
+                <div class="section-subhead">
+                  <h3 class="subhead-title" id="vault-chunks-title">Chunk Inspector</h3>
+                  <span class="pill pill-grey mono" id="vault-chunks-count">Select a doc</span>
+                </div>
+                <div class="vault-chunk-list" id="vault-chunk-list">
+                  <div class="empty-compact">Click any document on the left to inspect its parsed chunks, locators, and token counts.</div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Upload PDF / Markdown Form -->
+          <section class="card" aria-label="Upload PDF or Markdown document">
+            <div class="card-header">
+              <h2 class="card-title">Ingest PDF / Markdown</h2>
+              <span class="pill pill-blue">Live Chunk &amp; Index</span>
+            </div>
+
+            <div class="seg-tabs" role="tablist" aria-label="Upload input mode">
+              <button type="button" class="seg-tab is-active" data-upload-mode="file" aria-selected="true">Upload File (.pdf / .md / .txt)</button>
+              <button type="button" class="seg-tab" data-upload-mode="paste" aria-selected="false">Paste Markdown Text</button>
+            </div>
+
+            <form id="upload-form" class="upload-form">
+              <div id="upload-file-wrap">
+                <label class="dropzone" id="upload-dropzone" for="upload-file">
+                  <input type="file" id="upload-file" class="sr-only" accept=".pdf,.md,.txt,text/markdown,text/plain,application/pdf">
+                  <svg class="icon-lg dropzone-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                    <path d="M12 16V4M12 4L7.5 8.5M12 4L16.5 8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                    <path d="M4 15.5V18C4 19.1 4.9 20 6 20H18C19.1 20 20 19.1 20 18V15.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                  </svg>
+                  <span class="dropzone-title">Drop PDF, Markdown, or TXT file here</span>
+                  <span class="dropzone-sub" id="upload-file-label">or click to browse local evidence files</span>
+                </label>
+              </div>
+
+              <div id="upload-paste-wrap" hidden>
+                <label class="field-label" for="upload-paste-text">Markdown / Policy Content</label>
+                <textarea id="upload-paste-text" class="composer-textarea" rows="6" placeholder="# SOC 2 / ISO 27001 Evidence&#10;Paste policy clauses, audit logs, or control evidence here…"></textarea>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label class="field-label" for="upload-title">Document Title (optional)</label>
+                  <input type="text" id="upload-title" class="input-text" placeholder="e.g. Q4 Privileged Access Review">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="upload-doc-type">Document Type</label>
+                  <select id="upload-doc-type" class="select-input">
+                    <option value="evidence">evidence</option>
+                    <option value="policy">policy</option>
+                    <option value="tax_standard">tax_standard</option>
+                    <option value="vendor_evidence">vendor_evidence</option>
+                    <option value="procedure">procedure</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label class="field-label" for="upload-chunk-size">Chunk Size (chars/tokens)</label>
+                  <input type="number" id="upload-chunk-size" class="input-text mono" value="500" min="100" max="4000" step="50">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="upload-chunk-overlap">Chunk Overlap</label>
+                  <input type="number" id="upload-chunk-overlap" class="input-text mono" value="80" min="0" max="1000" step="10">
+                </div>
+              </div>
+
+              <button type="submit" class="btn btn-primary btn-full" id="btn-upload-doc">Ingest &amp; Re-Index Vault</button>
+              <div class="upload-status" id="upload-status" hidden></div>
+            </form>
+          </section>
+        </div>
+      </section>
+
+      <!-- =============================================================== -->
+      <!-- TAB 3: GOLDEN EVAL & BAD CASES                                  -->
+      <!-- =============================================================== -->
+      <section class="tab-panel" id="panel-eval" data-panel="eval" role="tabpanel" aria-labelledby="tab-btn-eval" hidden>
+        <section class="card eval-toolbar-card">
+          <div class="eval-toolbar">
+            <div>
+              <h2 class="card-title">25-Case Golden Evaluation Suite</h2>
+              <p class="card-hint" id="eval-run-meta">No evaluation run loaded yet. Click Run to benchmark retrieval ablation, grounding, latency, and prompt-injection resilience.</p>
+            </div>
+            <div class="eval-toolbar-actions">
+              <button type="button" class="btn btn-secondary" id="btn-refresh-eval">Load Latest</button>
+              <button type="button" class="btn btn-primary" id="btn-run-eval">
+                <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M4.2 3L12.8 8L4.2 13V3Z" fill="currentColor"/>
+                </svg>
+                <span>Run 25-Case Golden Evaluation</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6-KPI Summary Strip -->
+        <section class="kpi-grid" id="eval-kpi-grid" aria-label="Evaluation KPIs">
+          <div class="kpi-card">
+            <span class="kpi-label">Task Success Rate</span>
+            <span class="kpi-value mono" id="kpi-success">—</span>
+            <span class="kpi-sub" id="kpi-success-sub">Awaiting run</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Citation Grounding</span>
+            <span class="kpi-value mono" id="kpi-grounding">—</span>
+            <span class="kpi-sub" id="kpi-grounding-sub">Evidence-backed ratio</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Prompt Injection Defense</span>
+            <span class="kpi-value mono" id="kpi-injection">—</span>
+            <span class="kpi-sub" id="kpi-injection-sub">Adversarial block rate</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Recall@3 (Hybrid+Rerank)</span>
+            <span class="kpi-value mono" id="kpi-recall">—</span>
+            <span class="kpi-sub" id="kpi-recall-sub">Top-3 evidence hit rate</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">P95 Latency</span>
+            <span class="kpi-value mono" id="kpi-p95">—</span>
+            <span class="kpi-sub" id="kpi-p95-sub">End-to-end ms</span>
+          </div>
+          <div class="kpi-card">
+            <span class="kpi-label">Avg Tokens &amp; Est. Cost</span>
+            <span class="kpi-value mono" id="kpi-cost">—</span>
+            <span class="kpi-sub" id="kpi-cost-sub">Per-case tokens · total USD</span>
+          </div>
+        </section>
+
+        <!-- 4-Mode Retrieval Ablation Table -->
+        <section class="card" aria-label="4-Mode Retrieval Ablation Table">
+          <div class="card-header">
+            <div class="card-title-row">
+              <h2 class="card-title">4-Mode Retrieval Ablation Study</h2>
+              <span class="pill pill-green">BM25 vs Dense vs Hybrid RRF vs Hybrid + Rerank</span>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Retrieval Mode</th>
+                  <th>Recall@3</th>
+                  <th>MRR@5</th>
+                  <th>Avg Latency</th>
+                  <th>Lift vs BM25</th>
+                </tr>
+              </thead>
+              <tbody id="eval-ablation-tbody">
+                <tr>
+                  <td colspan="5" class="table-empty">Run or load an evaluation to view 4-mode retrieval ablation metrics.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- Bad Case & Edge-Case Diagnosis Panel -->
+        <section class="card" aria-label="Bad Case and Edge-Case Diagnosis">
+          <div class="card-header">
+            <div class="card-title-row">
+              <h2 class="card-title">Bad Case &amp; Edge-Case Diagnosis</h2>
+              <span class="pill pill-amber mono" id="eval-badcase-count">0 cases</span>
+            </div>
+          </div>
+          <div class="badcases-grid" id="eval-bad-cases">
+            <div class="empty-compact">Diagnostic bad-case root-cause cards will appear after loading an evaluation run.</div>
+          </div>
+        </section>
+
+        <!-- Full 25-Case Filterable Results Table -->
+        <section class="card" aria-label="Full 25-Case Results">
+          <div class="card-header">
+            <div class="card-title-row">
+              <h2 class="card-title">Full 25-Case Benchmark Results</h2>
+              <span class="pill pill-grey mono" id="eval-filter-count">0 / 0 shown</span>
+            </div>
+            <div class="filter-bar">
+              <label for="eval-filter-category" class="sr-only">Filter by category</label>
+              <select id="eval-filter-category" class="select-input select-sm">
+                <option value="all">All Categories</option>
+              </select>
+              <label for="eval-filter-status" class="sr-only">Filter by status</label>
+              <select id="eval-filter-status" class="select-input select-sm">
+                <option value="all">All Statuses</option>
+                <option value="pass">Passed Only</option>
+                <option value="fail">Failed Only</option>
+              </select>
+              <label for="eval-filter-search" class="sr-only">Search cases</label>
+              <input type="search" id="eval-filter-search" class="input-text input-sm" placeholder="Filter query / ID…">
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Case</th>
+                  <th>Category</th>
+                  <th>Query</th>
+                  <th>Expected</th>
+                  <th>Actual</th>
+                  <th>Grounded</th>
+                  <th>Citations / Recall</th>
+                  <th>Latency</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="eval-cases-tbody">
+                <tr>
+                  <td colspan="9" class="table-empty">No golden evaluation cases loaded yet.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </section>
+
+      <!-- =============================================================== -->
+      <!-- TAB 4: TRACES & MCP LAB                                         -->
+      <!-- =============================================================== -->
+      <section class="tab-panel" id="panel-traces" data-panel="traces" role="tabpanel" aria-labelledby="tab-btn-traces" hidden>
+        <!-- Trace & Cost Waterfall -->
+        <section class="card" aria-label="Trace and Cost Waterfall">
+          <div class="card-header">
+            <div class="card-title-row">
+              <h2 class="card-title">Trace &amp; Cost Waterfall</h2>
+              <span class="pill pill-blue">Langfuse-Style Observability</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-refresh-traces">Refresh Traces</button>
+          </div>
+
+          <div class="trace-kpi-strip">
+            <div class="mini-kpi">
+              <span class="mini-kpi-label">Total Traces</span>
+              <span class="mini-kpi-value mono" id="trace-kpi-count">0</span>
+            </div>
+            <div class="mini-kpi">
+              <span class="mini-kpi-label">Total Tokens</span>
+              <span class="mini-kpi-value mono" id="trace-kpi-tokens">0</span>
+            </div>
+            <div class="mini-kpi">
+              <span class="mini-kpi-label">Est. Cost USD</span>
+              <span class="mini-kpi-value mono" id="trace-kpi-cost">$0.0000</span>
+            </div>
+            <div class="mini-kpi">
+              <span class="mini-kpi-label">Avg Latency</span>
+              <span class="mini-kpi-value mono" id="trace-kpi-latency">0 ms</span>
+            </div>
+          </div>
+
+          <div class="traces-split">
+            <div class="traces-list-col">
+              <div class="section-subhead">
+                <h3 class="subhead-title">Recent Traces</h3>
+              </div>
+              <div class="traces-list" id="traces-list">
+                <div class="empty-compact">Loading traces…</div>
+              </div>
+            </div>
+
+            <div class="trace-detail-col">
+              <div id="trace-detail">
+                <div class="empty-compact">Select a trace to inspect its span waterfall, prompt versions, token counts, and span metadata.</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Live MCP JSON-RPC 2.0 Playground -->
+        <section class="card" aria-label="Live MCP JSON-RPC 2.0 Playground">
+          <div class="card-header">
+            <div class="card-title-row">
+              <h2 class="card-title">Live MCP (JSON-RPC 2.0) Playground</h2>
+              <span class="pill pill-mono">POST /mcp</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-mcp-list">List MCP Tools (tools/list)</button>
+          </div>
+
+          <!-- Discovered Tools Schema Grid -->
+          <div class="mcp-tools-grid" id="mcp-tools-grid">
+            <div class="empty-compact">Click <strong>List MCP Tools (tools/list)</strong> to inspect JSON Schema &amp; Risk/RBAC metadata for all 3 MCP tools.</div>
+          </div>
+
+          <!-- Interactive Tool Invocation Form -->
+          <div class="mcp-divider"></div>
+
+          <div class="scenario-strip" role="group" aria-label="MCP governance quick tests">
+            <span class="scenario-label">Governance Quick Tests:</span>
+            <button type="button" class="chip-btn" data-mcp-preset="search">Search Evidence</button>
+            <button type="button" class="chip-btn" data-mcp-preset="policy">Get Control Policy</button>
+            <button type="button" class="chip-btn" data-mcp-preset="rbac_deny">RBAC Block (read_only)</button>
+            <button type="button" class="chip-btn" data-mcp-preset="hitl_block">HITL Gate (approved=false)</button>
+            <button type="button" class="chip-btn" data-mcp-preset="approved_write">Approved Write (auditor)</button>
+          </div>
+
+          <form id="mcp-call-form" class="mcp-call-form">
+            <div class="mcp-call-controls">
+              <div class="field-group">
+                <label class="field-label" for="mcp-tool-select">Tool Name (<code>tools/call</code>)</label>
+                <select id="mcp-tool-select" class="select-input mono">
+                  <option value="search_evidence">search_evidence</option>
+                  <option value="get_control_policy">get_control_policy</option>
+                  <option value="record_audit_decision">record_audit_decision</option>
+                </select>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="mcp-role-select">Caller RBAC Role</label>
+                <select id="mcp-role-select" class="select-input mono">
+                  <option value="auditor">auditor</option>
+                  <option value="read_only">read_only</option>
+                </select>
+              </div>
+
+              <div class="field-group mcp-toggle-group">
+                <span class="field-label">Human Gate Approval</span>
+                <label class="checkbox-label">
+                  <input type="checkbox" id="mcp-approved-toggle">
+                  <span>approved = true</span>
+                </label>
+              </div>
+
+              <div class="mcp-submit-wrap">
+                <button type="submit" class="btn btn-primary" id="btn-mcp-call">Send JSON-RPC Call</button>
+              </div>
+            </div>
+
+            <div class="mcp-args-grid" id="mcp-args-container"></div>
+          </form>
+
+          <!-- Side-by-side Raw JSON-RPC Request & Response -->
+          <div class="jsonrpc-split">
+            <div class="jsonrpc-pane">
+              <div class="jsonrpc-head">
+                <span class="jsonrpc-title">JSON-RPC 2.0 Request</span>
+                <span class="pill pill-grey mono" id="mcp-req-method">POST /mcp</span>
+              </div>
+              <pre class="code-block mono" id="mcp-req-pre">{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/list",
+  "params": {}
+}</pre>
+            </div>
+
+            <div class="jsonrpc-pane">
+              <div class="jsonrpc-head">
+                <span class="jsonrpc-title">JSON-RPC 2.0 Response</span>
+                <div class="jsonrpc-meta">
+                  <span class="pill pill-grey mono" id="mcp-res-status">Ready</span>
+                  <span class="mono muted-sm" id="mcp-res-latency"></span>
+                </div>
+              </div>
+              <pre class="code-block mono" id="mcp-res-pre">// Execute tools/list or tools/call to inspect live JSON-RPC response.</pre>
+            </div>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

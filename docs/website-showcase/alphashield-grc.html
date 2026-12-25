@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AlphaShield GRC — Production AI Agent & Hybrid RAG Case Study | Victor Shih</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --surface: #111827;
+      --card: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.65;
+    }
+    .wrap { max-width: 1100px; margin: 0 auto; padding: 48px 24px 80px; }
+    .badge-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 18px; }
+    .badge {
+      font-size: 12px; font-weight: 600; padding: 4px 10px; border-radius: 999px;
+      background: rgba(56,189,248,0.12); color: var(--accent); border: 1px solid rgba(56,189,248,0.3);
+    }
+    h1 { font-size: clamp(28px, 4vw, 42px); line-height: 1.2; margin-bottom: 14px; letter-spacing: -0.02em; }
+    .lead { font-size: 18px; color: var(--muted); max-width: 780px; margin-bottom: 28px; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 40px; }
+    .btn {
+      display: inline-block; padding: 11px 20px; border-radius: 8px; font-weight: 600;
+      text-decoration: none; font-size: 14px; transition: opacity .15s;
+    }
+    .btn-primary { background: var(--accent); color: #0f172a; }
+    .btn-outline { border: 1px solid var(--border); color: var(--text); }
+    .btn:hover { opacity: 0.88; }
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px; margin-bottom: 44px;
+    }
+    .kpi {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px;
+    }
+    .kpi-val { font-size: 28px; font-weight: 700; color: var(--green); }
+    .kpi-lbl { font-size: 13px; color: var(--muted); margin-top: 4px; }
+    h2 { font-size: 22px; margin: 40px 0 16px; border-left: 4px solid var(--accent); padding-left: 12px; }
+    .shots { display: grid; grid-template-columns: 1fr; gap: 28px; margin-top: 16px; }
+    figure {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      overflow: hidden;
+    }
+    figure img { width: 100%; height: auto; display: block; border-bottom: 1px solid var(--border); }
+    figcaption { padding: 16px 20px; }
+    figcaption strong { display: block; font-size: 15px; margin-bottom: 4px; color: var(--text); }
+    figcaption span { font-size: 13.5px; color: var(--muted); }
+    .pillars {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px;
+    }
+    .pillar {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 20px;
+    }
+    .pillar h3 { font-size: 16px; color: var(--accent); margin-bottom: 8px; }
+    .pillar p { font-size: 14px; color: var(--muted); }
+    table { width: 100%; border-collapse: collapse; margin-top: 12px; background: var(--surface); border-radius: 10px; overflow: hidden; }
+    th, td { padding: 12px 16px; text-align: left; border-bottom: 1px solid var(--border); font-size: 14px; }
+    th { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; }
+    tr.winner { background: rgba(34,197,94,0.08); }
+    footer { margin-top: 56px; padding-top: 24px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="badge-row">
+      <span class="badge">LangGraph StateGraph + interrupt()</span>
+      <span class="badge">MCP (JSON-RPC 2.0) + RBAC</span>
+      <span class="badge">Hybrid FTS5 + Vector + Rerank RAG</span>
+      <span class="badge">25-Case Golden Eval</span>
+      <span class="badge">FastAPI SSE · SQLite · Docker</span>
+    </div>
+
+    <h1>AlphaShield GRC — Production Compliance &amp; Audit AI Agent</h1>
+    <p class="lead">
+      An evidence-centred ISO 27001 &amp; NZ IRD compliance audit studio engineered to bridge the gap
+      between fragile LLM demos and governed enterprise AI workflows—featuring verifiable citations,
+      prompt-injection quarantine, human-in-the-loop checkpoints, and automated ablation benchmarks.
+    </p>
+
+    <div class="cta-row">
+      <a class="btn btn-primary" href="https://github.com/victorshih-nz/alphashield-grc" target="_blank" rel="noopener">View Source on GitHub</a>
+      <a class="btn btn-outline" href="#screenshots">Explore Live Screenshots</a>
+      <a class="btn btn-outline" href="#benchmark">View 25-Case Benchmark</a>
+    </div>
+
+    <div class="kpi-grid">
+      <div class="kpi"><div class="kpi-val">97.7%</div><div class="kpi-lbl">MRR@5 (+9.1 pp over Dense-only via Hybrid + Rerank)</div></div>
+      <div class="kpi"><div class="kpi-val">100%</div><div class="kpi-lbl">Citation Grounding &amp; Prompt Injection Defense (25/25)</div></div>
+      <div class="kpi"><div class="kpi-val">3.2 ms</div><div class="kpi-lbl">Avg Hybrid + Rerank Retrieval Latency (SQLite FTS5)</div></div>
+      <div class="kpi"><div class="kpi-val">822 tok</div><div class="kpi-lbl">Avg Tokens / Task (~$0.00018 cloud-equivalent cost)</div></div>
+    </div>
+
+    <h2>Core AI Engineering Architecture</h2>
+    <div class="pillars">
+      <div class="pillar">
+        <h3>1. Hybrid RAG + Explainable Rerank</h3>
+        <p>PDF/Markdown structure-aware chunking with overlap preserves page/section locators. SQLite FTS5 BM25 + dense vectors fuse via RRF (k=60), followed by a 5-feature cross-feature reranker with per-document diversity demotion so conflicting policies surface together.</p>
+      </div>
+      <div class="pillar">
+        <h3>2. LangGraph Multi-Agent &amp; HITL Checkpointing</h3>
+        <p>Explicit 6-node StateGraph (Planner → Retriever → Assessor → Critic ⟲ → Human Gate → Finalize) with Critic self-correction, max_steps anti-loop bounds, real <code>interrupt()</code> human approval gates, and <code>SqliteSaver</code> durability across restarts.</p>
+      </div>
+      <div class="pillar">
+        <h3>3. Standard MCP (JSON-RPC 2.0) Governance</h3>
+        <p>Decouples agent tools via standard <code>tools/list</code> and <code>tools/call</code> with fail-closed RBAC (<code>-32003</code>) and mandatory human-approval gating (<code>-32004</code>) on state-mutating audit writes.</p>
+      </div>
+      <div class="pillar">
+        <h3>4. Context, Streaming &amp; Observability</h3>
+        <p>Multi-turn rolling summary compaction saves 40%+ history tokens; untrusted chunks are wrapped with tag-breakout sanitization. FastAPI SSE streams live steps &amp; tokens while persisting Langfuse-compatible Span waterfalls and USD cost estimates.</p>
+      </div>
+    </div>
+
+    <h2 id="benchmark">4-Mode Retrieval Ablation Study (25-Case Golden Suite)</h2>
+    <table>
+      <thead>
+        <tr><th>Retrieval Mode</th><th>Recall@3</th><th>MRR@5</th><th>Avg Latency</th><th>Lift vs Dense</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>BM25 Only (SQLite FTS5)</td><td>95.5%</td><td>94.3%</td><td>2.5 ms</td><td>+5.7 pp MRR</td></tr>
+        <tr><td>Dense Only (64-dim Vector)</td><td>97.7%</td><td>88.6%</td><td>2.4 ms</td><td>Baseline</td></tr>
+        <tr><td>Hybrid RRF (k=60)</td><td>97.7%</td><td>97.0%</td><td>2.5 ms</td><td>+8.4 pp MRR</td></tr>
+        <tr class="winner"><td><strong>Hybrid + Cross-Feature Rerank (Selected)</strong></td><td><strong>97.7%</strong></td><td><strong>97.7%</strong></td><td><strong>3.2 ms</strong></td><td><strong>+9.1 pp MRR</strong></td></tr>
+      </tbody>
+    </table>
+
+    <h2 id="screenshots">System Screenshots</h2>
+    <div class="shots">
+      <figure>
+        <img src="images/01-agent-studio-langgraph-dag.png" alt="AlphaShield GRC Agent Studio showing LangGraph 6-node DAG, Prompt Injection Shield, and MCP tool calls">
+        <figcaption>
+          <strong>1. Agent Studio — Real-Time LangGraph DAG, Prompt Injection Quarantine &amp; HITL Gate</strong>
+          <span>Visualizes every state transition in real time over SSE, isolates embedded prompt-injection attempts inside &lt;UNTRUSTED_EVIDENCE_DATA&gt;, logs MCP tool governance, and persists paused checkpoints in SqliteSaver.</span>
+        </figcaption>
+      </figure>
+      <figure>
+        <img src="images/03-golden-eval-ablation.png" alt="Golden Evaluation Suite showing 100% task success, 4-mode ablation table, and Bad Case diagnosis">
+        <figcaption>
+          <strong>2. 25-Case Golden Evaluation &amp; Bad-Case Root-Cause Analysis</strong>
+          <span>Quantifies Task Success, Citation Grounding, Prompt Injection Defense, P95 Latency, Token Cost, and 4-mode Retrieval Ablation—turning prompt and retrieval tuning into a measurable engineering loop.</span>
+        </figcaption>
+      </figure>
+      <figure>
+        <img src="images/02-rag-rerank-vault.png" alt="RAG & Rerank Lab showing PDF/Markdown ingestion, 4-mode comparison, and chunk locators">
+        <figcaption>
+          <strong>3. RAG &amp; Rerank Lab — Transparent Chunk Locators &amp; Rank-Delta Diagnostics</strong>
+          <span>Inspects every ingested chunk with section/page locators and token counts, and compares BM25 vs Dense vs Hybrid RRF vs Hybrid+Rerank side by side.</span>
+        </figcaption>
+      </figure>
+      <figure>
+        <img src="images/04-traces-mcp-lab.png" alt="Traces & MCP Lab showing Langfuse-style span waterfall and MCP JSON-RPC RBAC denial">
+        <figcaption>
+          <strong>4. Observability Waterfall &amp; Live MCP (JSON-RPC 2.0) Governance Playground</strong>
+          <span>Tracks per-span latency, prompt version, token usage, and USD cost alongside live JSON-RPC 2.0 RBAC testing (blocking read_only writes with -32003 PERMISSION_DENIED).</span>
+        </figcaption>
+      </figure>
+    </div>
+
+    <footer>
+      Built by Victor Shih · Python · FastAPI · LangGraph · MCP · SQLite FTS5 · Docker ·
+      <a href="https://github.com/victorshih-nz/alphashield-grc" style="color:var(--accent);">github.com/victorshih-nz/alphashield-grc</a>
+    </footer>
+  </div>
+</body>
+</html>

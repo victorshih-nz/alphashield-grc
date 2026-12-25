@@ -1,0 +1,635 @@
+"""Single-file SQLite + FTS5 persistence layer for AlphaShield GRC MVP.
+
+WHY: One local SQLite database with WAL mode + real FTS5 BM25 indexing replaces
+separate Postgres/Redis/Elasticsearch infrastructure for zero-ops local demos
+while preserving true relational integrity, full-text BM25, and thread safety.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import uuid
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+
+def utc_now() -> str:
+    """Return an ISO-8601 UTC timestamp string."""
+    return datetime.now(UTC).isoformat()
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS documents (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    doc_type TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    char_count INTEGER NOT NULL,
+    chunk_count INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    id TEXT PRIMARY KEY,
+    doc_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    chunk_index INTEGER NOT NULL,
+    locator TEXT NOT NULL,
+    content TEXT NOT NULL,
+    token_count INTEGER NOT NULL,
+    embedding_json TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id);
+
+-- Real SQLite FTS5 virtual table enabling genuine BM25 lexical ranking.
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    chunk_id UNINDEXED,
+    doc_title,
+    locator,
+    content,
+    tokenize='porter unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS controls (
+    control_code TEXT PRIMARY KEY,
+    domain TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT NOT NULL,
+    freshness_days INTEGER NOT NULL,
+    jurisdiction TEXT NOT NULL,
+    policy_requirement TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_decisions (
+    id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    control_code TEXT NOT NULL,
+    posture TEXT NOT NULL,
+    approved INTEGER NOT NULL,
+    reviewer TEXT NOT NULL,
+    note TEXT NOT NULL,
+    citations_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS agent_threads (
+    thread_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    control_code TEXT,
+    query TEXT NOT NULL,
+    interrupt_payload_json TEXT,
+    result_json TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS traces (
+    trace_id TEXT PRIMARY KEY,
+    thread_id TEXT NOT NULL,
+    query TEXT NOT NULL,
+    prompt_version TEXT NOT NULL,
+    model TEXT NOT NULL,
+    status TEXT NOT NULL,
+    total_tokens INTEGER NOT NULL,
+    estimated_cost_usd REAL NOT NULL,
+    latency_ms REAL NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS spans (
+    span_id TEXT PRIMARY KEY,
+    trace_id TEXT NOT NULL REFERENCES traces(trace_id) ON DELETE CASCADE,
+    parent_span_id TEXT,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    status TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    latency_ms REAL NOT NULL,
+    metadata_json TEXT NOT NULL,
+    started_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_spans_trace_id ON spans(trace_id);
+
+CREATE TABLE IF NOT EXISTS eval_runs (
+    run_id TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    summary_json TEXT NOT NULL,
+    ablation_json TEXT NOT NULL,
+    bad_cases_json TEXT NOT NULL,
+    results_json TEXT NOT NULL
+);
+"""
+
+
+class Database:
+    """Thread-safe SQLite repository with WAL concurrency and FTS5 BM25 support."""
+
+    def __init__(self, sqlite_path: str = "data/alphashield_mvp.db") -> None:
+        self.sqlite_path = sqlite_path
+        if sqlite_path != ":memory:":
+            Path(sqlite_path).parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(sqlite_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_db()
+
+    def _init_db(self) -> None:
+        with self._lock:
+            if self.sqlite_path != ":memory:":
+                self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._conn.execute("PRAGMA busy_timeout=5000;")
+            self._conn.executescript(SCHEMA_SQL)
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # --- Documents & Chunks -------------------------------------------------
+
+    def count_documents(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS cnt FROM documents").fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def upsert_document(self, doc: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO documents
+                    (id, title, filename, doc_type, sha256, char_count, chunk_count, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    title=excluded.title,
+                    filename=excluded.filename,
+                    doc_type=excluded.doc_type,
+                    sha256=excluded.sha256,
+                    char_count=excluded.char_count,
+                    chunk_count=excluded.chunk_count,
+                    created_at=excluded.created_at
+                """,
+                (
+                    doc["id"],
+                    doc["title"],
+                    doc["filename"],
+                    doc["doc_type"],
+                    doc["sha256"],
+                    int(doc["char_count"]),
+                    int(doc["chunk_count"]),
+                    doc.get("created_at") or utc_now(),
+                ),
+            )
+            self._conn.commit()
+
+    def replace_document_chunks(
+        self, doc_id: str, doc_title: str, chunks: list[dict[str, Any]]
+    ) -> None:
+        """Atomically replace chunk rows and synchronized FTS5 index rows for a doc."""
+        with self._lock:
+            old_ids = [
+                r["id"]
+                for r in self._conn.execute(
+                    "SELECT id FROM chunks WHERE doc_id = ?", (doc_id,)
+                ).fetchall()
+            ]
+            if old_ids:
+                self._conn.executemany(
+                    "DELETE FROM chunks_fts WHERE chunk_id = ?", [(cid,) for cid in old_ids]
+                )
+            self._conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+
+            self._conn.executemany(
+                """
+                INSERT INTO chunks
+                    (id, doc_id, chunk_index, locator, content, token_count, embedding_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        c["id"],
+                        doc_id,
+                        int(c["chunk_index"]),
+                        c["locator"],
+                        c["content"],
+                        int(c["token_count"]),
+                        json.dumps(c["embedding"]),
+                    )
+                    for c in chunks
+                ],
+            )
+            self._conn.executemany(
+                """
+                INSERT INTO chunks_fts (chunk_id, doc_title, locator, content)
+                VALUES (?, ?, ?, ?)
+                """,
+                [(c["id"], doc_title, c["locator"], c["content"]) for c in chunks],
+            )
+            self._conn.commit()
+
+    def list_documents(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM documents ORDER BY created_at DESC, id ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_document(self, doc_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_all_chunks(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.locator, c.content,
+                       c.token_count, c.embedding_json, d.title AS doc_title, d.doc_type
+                FROM chunks c
+                JOIN documents d ON d.id = c.doc_id
+                ORDER BY c.doc_id, c.chunk_index
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_chunks_by_doc(self, doc_id: str) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.locator, c.content,
+                       c.token_count, d.title AS doc_title, d.doc_type
+                FROM chunks c
+                JOIN documents d ON d.id = c.doc_id
+                WHERE c.doc_id = ?
+                ORDER BY c.chunk_index
+                """,
+                (doc_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def search_fts(self, fts_query: str, limit: int = 20) -> list[dict[str, Any]]:
+        """Execute real SQLite FTS5 BM25 ranking (lower bm25() = stronger match)."""
+        if not fts_query.strip():
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.locator, c.content,
+                       c.token_count, c.embedding_json, d.title AS doc_title, d.doc_type,
+                       bm25(chunks_fts) AS raw_bm25
+                FROM chunks_fts
+                JOIN chunks c ON c.id = chunks_fts.chunk_id
+                JOIN documents d ON d.id = c.doc_id
+                WHERE chunks_fts MATCH ?
+                ORDER BY raw_bm25 ASC
+                LIMIT ?
+                """,
+                (fts_query, limit),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # --- Controls & Audit Decisions -----------------------------------------
+
+    def upsert_control(self, control: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO controls
+                    (control_code, domain, title, description, freshness_days,
+                     jurisdiction, policy_requirement)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(control_code) DO UPDATE SET
+                    domain=excluded.domain,
+                    title=excluded.title,
+                    description=excluded.description,
+                    freshness_days=excluded.freshness_days,
+                    jurisdiction=excluded.jurisdiction,
+                    policy_requirement=excluded.policy_requirement
+                """,
+                (
+                    control["control_code"],
+                    control["domain"],
+                    control["title"],
+                    control["description"],
+                    int(control["freshness_days"]),
+                    control["jurisdiction"],
+                    control["policy_requirement"],
+                ),
+            )
+            self._conn.commit()
+
+    def get_control(self, control_code: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM controls WHERE UPPER(control_code) = UPPER(?)",
+                (control_code.strip(),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_controls(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM controls ORDER BY control_code ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def insert_audit_decision(
+        self,
+        *,
+        thread_id: str,
+        control_code: str,
+        posture: str,
+        approved: bool,
+        reviewer: str,
+        note: str,
+        citations: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        record = {
+            "id": f"dec-{uuid.uuid4().hex[:12]}",
+            "thread_id": thread_id,
+            "control_code": control_code,
+            "posture": posture,
+            "approved": 1 if approved else 0,
+            "reviewer": reviewer,
+            "note": note,
+            "citations_json": json.dumps(citations),
+            "created_at": utc_now(),
+        }
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO audit_decisions
+                    (id, thread_id, control_code, posture, approved, reviewer,
+                     note, citations_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                tuple(record.values()),
+            )
+            self._conn.commit()
+        return {**record, "approved": approved, "citations": citations}
+
+    def list_audit_decisions(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM audit_decisions ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+            out = []
+            for r in rows:
+                item = dict(r)
+                item["approved"] = bool(item["approved"])
+                item["citations"] = json.loads(item.pop("citations_json"))
+                out.append(item)
+            return out
+
+    # --- Agent Threads ------------------------------------------------------
+
+    def upsert_agent_thread(
+        self,
+        *,
+        thread_id: str,
+        status: str,
+        control_code: str | None,
+        query: str,
+        interrupt_payload: dict[str, Any] | None = None,
+        result: dict[str, Any] | None = None,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO agent_threads
+                    (thread_id, status, control_code, query,
+                     interrupt_payload_json, result_json, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(thread_id) DO UPDATE SET
+                    status=excluded.status,
+                    control_code=excluded.control_code,
+                    query=excluded.query,
+                    interrupt_payload_json=excluded.interrupt_payload_json,
+                    result_json=excluded.result_json,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    thread_id,
+                    status,
+                    control_code,
+                    query,
+                    json.dumps(interrupt_payload) if interrupt_payload is not None else None,
+                    json.dumps(result) if result is not None else None,
+                    utc_now(),
+                ),
+            )
+            self._conn.commit()
+
+    def get_agent_thread(self, thread_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM agent_threads WHERE thread_id = ?", (thread_id,)
+            ).fetchone()
+            return self._decode_thread(row) if row else None
+
+    def list_agent_threads(
+        self, *, status: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            if status:
+                rows = self._conn.execute(
+                    """
+                    SELECT * FROM agent_threads
+                    WHERE status = ?
+                    ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_threads ORDER BY updated_at DESC LIMIT ?", (limit,)
+                ).fetchall()
+            return [self._decode_thread(r) for r in rows]
+
+    @staticmethod
+    def _decode_thread(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        raw_int = item.pop("interrupt_payload_json")
+        raw_res = item.pop("result_json")
+        item["interrupt_payload"] = json.loads(raw_int) if raw_int else None
+        item["result"] = json.loads(raw_res) if raw_res else None
+        return item
+
+    # --- Traces, Spans & Eval Runs ------------------------------------------
+
+    def insert_trace(self, trace: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO traces
+                    (trace_id, thread_id, query, prompt_version, model, status,
+                     total_tokens, estimated_cost_usd, latency_ms, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trace["trace_id"],
+                    trace["thread_id"],
+                    trace["query"],
+                    trace["prompt_version"],
+                    trace["model"],
+                    trace["status"],
+                    int(trace["total_tokens"]),
+                    float(trace["estimated_cost_usd"]),
+                    float(trace["latency_ms"]),
+                    trace.get("created_at") or utc_now(),
+                ),
+            )
+            self._conn.commit()
+
+    def update_trace(
+        self,
+        trace_id: str,
+        *,
+        status: str,
+        total_tokens: int,
+        estimated_cost_usd: float,
+        latency_ms: float,
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE traces
+                SET status = ?, total_tokens = ?, estimated_cost_usd = ?, latency_ms = ?
+                WHERE trace_id = ?
+                """,
+                (status, int(total_tokens), float(estimated_cost_usd), float(latency_ms), trace_id),
+            )
+            self._conn.commit()
+
+    def insert_span(self, span: dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO spans
+                    (span_id, trace_id, parent_span_id, name, kind, status,
+                     input_tokens, output_tokens, latency_ms, metadata_json, started_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    span["span_id"],
+                    span["trace_id"],
+                    span.get("parent_span_id"),
+                    span["name"],
+                    span["kind"],
+                    span["status"],
+                    int(span["input_tokens"]),
+                    int(span["output_tokens"]),
+                    float(span["latency_ms"]),
+                    json.dumps(span.get("metadata", {})),
+                    span.get("started_at") or utc_now(),
+                ),
+            )
+            self._conn.commit()
+
+    def list_traces(self, limit: int = 30) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM traces ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+            traces = [dict(r) for r in rows]
+            for tr in traces:
+                sp_rows = self._conn.execute(
+                    "SELECT * FROM spans WHERE trace_id = ? ORDER BY started_at ASC",
+                    (tr["trace_id"],),
+                ).fetchall()
+                tr["spans"] = [
+                    {**dict(s), "metadata": json.loads(s["metadata_json"])} for s in sp_rows
+                ]
+                for s in tr["spans"]:
+                    s.pop("metadata_json", None)
+            return traces
+
+    def get_trace(self, trace_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM traces WHERE trace_id = ?", (trace_id,)
+            ).fetchone()
+            if not row:
+                return None
+            tr = dict(row)
+            sp_rows = self._conn.execute(
+                "SELECT * FROM spans WHERE trace_id = ? ORDER BY started_at ASC", (trace_id,)
+            ).fetchall()
+            tr["spans"] = [
+                {**dict(s), "metadata": json.loads(s["metadata_json"])} for s in sp_rows
+            ]
+            for s in tr["spans"]:
+                s.pop("metadata_json", None)
+            return tr
+
+    def insert_eval_run(
+        self,
+        *,
+        run_id: str,
+        summary: dict[str, Any],
+        ablation: dict[str, Any],
+        bad_cases: list[dict[str, Any]],
+        results: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        created_at = utc_now()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO eval_runs
+                    (run_id, created_at, summary_json, ablation_json, bad_cases_json, results_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    created_at,
+                    json.dumps(summary),
+                    json.dumps(ablation),
+                    json.dumps(bad_cases),
+                    json.dumps(results),
+                ),
+            )
+            self._conn.commit()
+        return {
+            "run_id": run_id,
+            "created_at": created_at,
+            "summary": summary,
+            "ablation": ablation,
+            "bad_cases": bad_cases,
+            "results": results,
+        }
+
+    def list_eval_runs(self, limit: int = 10) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM eval_runs ORDER BY created_at DESC LIMIT ?", (limit,)
+            ).fetchall()
+            return [
+                {
+                    "run_id": r["run_id"],
+                    "created_at": r["created_at"],
+                    "summary": json.loads(r["summary_json"]),
+                    "ablation": json.loads(r["ablation_json"]),
+                    "bad_cases": json.loads(r["bad_cases_json"]),
+                    "results": json.loads(r["results_json"]),
+                }
+                for r in rows
+            ]
+
+    def get_latest_eval_run(self) -> dict[str, Any] | None:
+        runs = self.list_eval_runs(limit=1)
+        return runs[0] if runs else None
+
+    def counts(self) -> dict[str, int]:
+        with self._lock:
+            q = self._conn.execute
+            return {
+                "documents": int(q("SELECT COUNT(*) FROM documents").fetchone()[0]),
+                "chunks": int(q("SELECT COUNT(*) FROM chunks").fetchone()[0]),
+                "controls": int(q("SELECT COUNT(*) FROM controls").fetchone()[0]),
+                "traces": int(q("SELECT COUNT(*) FROM traces").fetchone()[0]),
+            }

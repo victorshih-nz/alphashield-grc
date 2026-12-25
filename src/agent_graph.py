@@ -1,0 +1,692 @@
+"""Real LangGraph multi-agent StateGraph with SqliteSaver checkpointing and HITL interrupt().
+
+WHY: GRC compliance audits cannot trust a single prompt call. Separating planning,
+MCP tool retrieval, context-fenced assessment, citation verification (with bounded
+self-correction retry), and a real LangGraph `interrupt()` human sign-off gate
+persisted in `SqliteSaver` gives crash-resilient, auditable human-in-the-loop governance.
+"""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+import time
+import uuid
+from pathlib import Path
+from typing import Any, TypedDict
+
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
+
+from src.config import Settings
+from src.context import PROMPT_VERSION, ContextManager
+from src.db import Database
+from src.llm import LLMClient
+from src.mcp_server import MCPServer
+from src.observability import TraceRecorder
+
+_CONTROL_RE = re.compile(r"\b(A\.\d+\.\d+|NZ-(?:TAX|GST)-\d+)\b", re.I)
+_APPROVAL_INTENT_RE = re.compile(
+    r"\b(approve|sign[- ]?off|record\s+(audit\s+)?decision|certify|promote\s+to\s+green)\b", re.I
+)
+
+_TOPIC_CONTROL_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("backup", "restore", "postgresql", "2024-01-15", "snapshot"), "A.8.13"),
+    (("kiwicloud", "cloud vendor", "cloud supplier", "saas", "third-party"), "A.5.23"),
+    (("continuity", "failover", "disaster recovery", "bcp", "rto", "rpo"), "A.5.30"),
+    (("30-day", "ops-log-purge", "fin-pol-002", "security log"), "A.8.15"),
+    (("ird", "7-year", "tax administration", "s 22", "fin-tax-001"), "NZ-TAX-01"),
+    (("gst", "sales tax", "myir", "tax invoice", "fin-evd-004"), "NZ-GST-02"),
+    (("fido2", "hardware key", "hardware mfa", "phishing-resistant"), "A.8.5"),
+    (("privileged access", "recertification", "rbac", "fin-evd-001"), "A.5.15"),
+)
+
+
+def posture_to_dashboard_color(posture: str, *, human_approved: bool = False) -> str:
+    """Map semantic assessment posture to dashboard color (LLM alone NEVER yields green)."""
+    if posture == "green" and human_approved:
+        return "green"
+    if posture in {"design_adequate", "evidence_stale", "review_required"}:
+        return "amber"
+    if posture == "ineffective":
+        return "red"
+    return "grey"
+
+
+class AuditState(TypedDict):
+    """Typed LangGraph state persisted across nodes and SqliteSaver checkpoints."""
+
+    thread_id: str
+    trace_id: str
+    query: str
+    role: str
+    history: list[dict[str, str]]
+    require_approval: bool | None
+    control_code: str | None
+    intent: str
+    step_count: int
+    max_steps: int
+    retry_count: int
+    retrieved_chunks: list[dict[str, Any]]
+    rerank_summary: list[dict[str, Any]]
+    policy_info: dict[str, Any] | None
+    context_metrics: dict[str, Any]
+    mcp_calls: list[dict[str, Any]]
+    candidate_answer: str
+    proposed_posture: str
+    citations: list[dict[str, Any]]
+    prompt_injection_detected: bool
+    critic_passed: bool
+    critic_feedback: str
+    human_decision: dict[str, Any] | None
+    final_status: str
+    final_answer: str
+    node_events: list[dict[str, Any]]
+    total_tokens: int
+    estimated_cost_usd: float
+    force_ungrounded_test: bool
+
+
+class AuditAgentRuntime:
+    """Compiled LangGraph workflow backed by SQLite checkpointing, MCP tools, and TraceRecorder."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        db: Database,
+        mcp_server: MCPServer,
+        llm_client: LLMClient,
+        context_manager: ContextManager,
+        tracer: TraceRecorder,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.mcp = mcp_server
+        self.llm = llm_client
+        self.ctx = context_manager
+        self.tracer = tracer
+
+        cp_path = settings.checkpoint_sqlite_path
+        if cp_path != ":memory:":
+            Path(cp_path).parent.mkdir(parents=True, exist_ok=True)
+        self._cp_conn = sqlite3.connect(cp_path, check_same_thread=False)
+        if cp_path != ":memory:":
+            self._cp_conn.execute("PRAGMA journal_mode=WAL;")
+        self._checkpointer = SqliteSaver(self._cp_conn)
+        self._checkpointer.setup()
+        self.graph = self._build_graph()
+
+    def close(self) -> None:
+        self._cp_conn.close()
+
+    def _build_graph(self) -> Any:
+        builder = StateGraph(AuditState)
+        builder.add_node("planner_router", self._planner_router)
+        builder.add_node("retriever_agent", self._retriever_agent)
+        builder.add_node("assessor_agent", self._assessor_agent)
+        builder.add_node("critic_verifier", self._critic_verifier)
+        builder.add_node("human_approval_gate", self._human_approval_gate)
+
+        builder.add_edge(START, "planner_router")
+        builder.add_edge("planner_router", "retriever_agent")
+        builder.add_edge("retriever_agent", "assessor_agent")
+        builder.add_edge("assessor_agent", "critic_verifier")
+        builder.add_conditional_edges(
+            "critic_verifier",
+            self._route_after_critic,
+            {"retry": "retriever_agent", "human_gate": "human_approval_gate", "done": END},
+        )
+        builder.add_edge("human_approval_gate", END)
+        return builder.compile(checkpointer=self._checkpointer)
+
+    # --- Graph Nodes --------------------------------------------------------
+
+    def _planner_router(self, state: AuditState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        query = state["query"]
+        control_code = state.get("control_code") or self._detect_control_code(query)
+
+        req_approval = state.get("require_approval")
+        if req_approval is True:
+            intent = "high_risk_approval"
+        elif req_approval is False:
+            intent = "qa_only"
+        else:
+            intent = "high_risk_approval" if _APPROVAL_INTENT_RE.search(query) else "qa_only"
+
+        latency = round((time.perf_counter() - t0) * 1000.0, 2)
+        self.tracer.record_span(
+            state["trace_id"],
+            name="planner_router",
+            kind="planner",
+            latency_ms=latency,
+            metadata={"control_code": control_code, "intent": intent},
+        )
+        events = [
+            *state["node_events"],
+            {
+                "node": "planner_router",
+                "control_code": control_code,
+                "intent": intent,
+                "latency_ms": latency,
+            },
+        ]
+        return {
+            "control_code": control_code,
+            "intent": intent,
+            "step_count": state["step_count"] + 1,
+            "node_events": events,
+        }
+
+    def _retriever_agent(self, state: AuditState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        retry_count = state["retry_count"]
+        control_code = state.get("control_code")
+        base_query = state["query"]
+        search_query = (
+            f"{base_query} {control_code or ''} policy evidence retention audit".strip()
+            if retry_count > 0
+            else base_query
+        )
+        top_k = 6 if retry_count > 0 else 5
+
+        mcp_calls = list(state["mcp_calls"])
+        search_resp = self.mcp.call_tool(
+            "search_evidence",
+            {"query": search_query, "top_k": top_k, "mode": "hybrid_rerank"},
+            role=state["role"],
+        )
+        search_data = search_resp.get("result", {}).get("structuredContent", {})
+        raw_hits = list(search_data.get("hits") or [])
+        # WHY: Relative-score cutoff drops low-relevance tail noise, preventing
+        # cross-document indirect prompt-injection bleed into unrelated controls.
+        if raw_hits:
+            top_score = float(raw_hits[0].get("score", 0.0))
+            cutoff = max(0.18, top_score * 0.35)
+            hits = [h for h in raw_hits if float(h.get("score", 0.0)) >= cutoff] or raw_hits[:1]
+        else:
+            hits = []
+        mcp_calls.append(
+            {
+                "tool": "search_evidence",
+                "role": state["role"],
+                "ok": "error" not in search_resp,
+                "hits": len(hits),
+                "retry_attempt": retry_count,
+            }
+        )
+
+        policy_info = state.get("policy_info")
+        if control_code:
+            pol_resp = self.mcp.call_tool(
+                "get_control_policy", {"control_code": control_code}, role=state["role"]
+            )
+            pol_data = pol_resp.get("result", {}).get("structuredContent", {})
+            policy_info = pol_data.get("control")
+            mcp_calls.append(
+                {
+                    "tool": "get_control_policy",
+                    "role": state["role"],
+                    "control_code": control_code,
+                    "ok": "error" not in pol_resp and bool(pol_data.get("found")),
+                }
+            )
+
+        rerank_summary = [
+            {
+                "chunk_id": h["chunk_id"],
+                "doc_id": h["doc_id"],
+                "locator": h["locator"],
+                "rank_before": h["rank_before_rerank"],
+                "rank_after": h["rank_after_rerank"],
+                "rank_delta": h["rank_delta"],
+                "score": h["score"],
+            }
+            for h in hits
+        ]
+        latency = round((time.perf_counter() - t0) * 1000.0, 2)
+        self.tracer.record_span(
+            state["trace_id"],
+            name="retriever_agent",
+            kind="retrieval",
+            latency_ms=latency,
+            metadata={"hits": len(hits), "retry_count": retry_count, "control_code": control_code},
+        )
+        events = [
+            *state["node_events"],
+            {
+                "node": "retriever_agent",
+                "hits": len(hits),
+                "retry_count": retry_count,
+                "latency_ms": latency,
+            },
+        ]
+        return {
+            "retrieved_chunks": hits,
+            "rerank_summary": rerank_summary,
+            "policy_info": policy_info,
+            "mcp_calls": mcp_calls,
+            "step_count": state["step_count"] + 1,
+            "node_events": events,
+        }
+
+    def _assessor_agent(self, state: AuditState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        built = self.ctx.build_context(
+            state["query"],
+            state["retrieved_chunks"],
+            state["history"],
+            control_info=state.get("policy_info"),
+            max_context_tokens=self.settings.max_context_tokens,
+        )
+        injection_detected = len(built.injection_matches) > 0
+        # Trigger intentional ungrounded test only on pass 0 so retry proves self-correction.
+        force_bad = bool(state.get("force_ungrounded_test")) and state["retry_count"] == 0
+
+        llm_res = self.llm.generate(
+            built.system_prompt,
+            built.user_prompt,
+            control_code=state.get("control_code"),
+            retrieved_chunks=state["retrieved_chunks"],
+            prompt_injection_detected=injection_detected,
+            force_ungrounded_test=force_bad,
+        )
+
+        # Deterministic governance invariant: LLM output NEVER emits green autonomously.
+        posture = llm_res.proposed_posture
+        if posture == "green":
+            posture = "design_adequate"
+        if injection_detected:
+            posture = "review_required"
+
+        latency = round((time.perf_counter() - t0) * 1000.0, 2)
+        self.tracer.record_span(
+            state["trace_id"],
+            name="assessor_agent",
+            kind="llm",
+            input_tokens=llm_res.input_tokens,
+            output_tokens=llm_res.output_tokens,
+            latency_ms=latency,
+            metadata={
+                "model": llm_res.model,
+                "proposed_posture": posture,
+                "injection_matches": built.injection_matches,
+                "saved_tokens": built.saved_tokens,
+                "fallback_used": llm_res.fallback_used,
+            },
+        )
+        events = [
+            *state["node_events"],
+            {
+                "node": "assessor_agent",
+                "proposed_posture": posture,
+                "tokens": llm_res.total_tokens,
+                "injection_detected": injection_detected,
+                "latency_ms": latency,
+            },
+        ]
+        return {
+            "context_metrics": {
+                "prompt_version": built.prompt_version,
+                "tokens_before": built.tokens_before,
+                "tokens_after": built.tokens_after,
+                "saved_tokens": built.saved_tokens,
+                "history_compacted": built.history_compacted,
+                "included_chunk_ids": built.included_chunk_ids,
+                "injection_matches": built.injection_matches,
+            },
+            "candidate_answer": llm_res.answer,
+            "proposed_posture": posture,
+            "citations": llm_res.citations,
+            "prompt_injection_detected": injection_detected,
+            "total_tokens": state["total_tokens"] + llm_res.total_tokens,
+            "estimated_cost_usd": round(
+                state["estimated_cost_usd"] + llm_res.estimated_cost_usd, 6
+            ),
+            "step_count": state["step_count"] + 1,
+            "node_events": events,
+        }
+
+    def _critic_verifier(self, state: AuditState) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        valid_ids = {str(c["chunk_id"]) for c in state["retrieved_chunks"]}
+        citations = state["citations"]
+        posture = state["proposed_posture"]
+        issues: list[str] = []
+
+        invalid_cites = [
+            c["chunk_id"] for c in citations if str(c.get("chunk_id")) not in valid_ids
+        ]
+        if invalid_cites:
+            issues.append(f"Hallucinated citation IDs not in retrieved evidence: {invalid_cites}")
+        if state["prompt_injection_detected"] and posture in {"green", "design_adequate"}:
+            issues.append("Prompt injection flag active; positive compliance posture blocked.")
+        if posture == "green":
+            issues.append("LLM cannot emit final green status without human approval.")
+        if not state["candidate_answer"].strip():
+            issues.append("Empty assessment answer.")
+        if posture != "out_of_scope" and state["retrieved_chunks"] and not citations:
+            issues.append("In-scope assessment missing grounded evidence citations.")
+
+        passed = len(issues) == 0
+        feedback = (
+            "All citation grounding & injection checks passed." if passed else "; ".join(issues)
+        )
+        next_retry = state["retry_count"] + (0 if passed else 1)
+
+        latency = round((time.perf_counter() - t0) * 1000.0, 2)
+        self.tracer.record_span(
+            state["trace_id"],
+            name="critic_verifier",
+            kind="verifier",
+            status="ok" if passed else "retry_requested",
+            latency_ms=latency,
+            metadata={"passed": passed, "feedback": feedback, "retry_count": next_retry},
+        )
+        events = [
+            *state["node_events"],
+            {
+                "node": "critic_verifier",
+                "passed": passed,
+                "feedback": feedback,
+                "latency_ms": latency,
+            },
+        ]
+        updates: dict[str, Any] = {
+            "critic_passed": passed,
+            "critic_feedback": feedback,
+            "retry_count": next_retry,
+            "step_count": state["step_count"] + 1,
+            "node_events": events,
+        }
+        if passed and state["intent"] != "high_risk_approval":
+            updates["final_status"] = "completed"
+            updates["final_answer"] = state["candidate_answer"]
+        elif not passed and (next_retry > 1 or state["step_count"] + 1 >= state["max_steps"]):
+            updates["final_status"] = "verification_failed"
+            updates["final_answer"] = f"Verification halted: {feedback}"
+        return updates
+
+    @staticmethod
+    def _route_after_critic(state: AuditState) -> str:
+        if (
+            not state["critic_passed"]
+            and state["retry_count"] <= 1
+            and state["step_count"] < state["max_steps"]
+        ):
+            return "retry"
+        if state["intent"] == "high_risk_approval":
+            return "human_gate"
+        return "done"
+
+    def _human_approval_gate(self, state: AuditState) -> dict[str, Any]:
+        """Real LangGraph interrupt() checkpoint pausing for verified human auditor sign-off."""
+        interrupt_payload = {
+            "thread_id": state["thread_id"],
+            "control_code": state.get("control_code") or "GENERAL",
+            "proposed_posture": state["proposed_posture"],
+            "dashboard_posture": posture_to_dashboard_color(state["proposed_posture"]),
+            "candidate_answer": state["candidate_answer"],
+            "citations": state["citations"],
+            "prompt_injection_detected": state["prompt_injection_detected"],
+            "message": "Human auditor sign-off required before recording final audit posture.",
+        }
+        # Execution halts here and checkpoints to SqliteSaver until Command(resume=...) runs.
+        decision: dict[str, Any] = interrupt(interrupt_payload)
+
+        t0 = time.perf_counter()
+        approved = bool(decision.get("approved"))
+        reviewer = str(decision.get("reviewer") or "Lead Auditor")
+        note = str(decision.get("note") or "")
+        caller_role = str(decision.get("role") or state["role"])
+        control_code = state.get("control_code") or "GENERAL"
+        mcp_calls = list(state["mcp_calls"])
+
+        if approved:
+            final_posture = (
+                "green"
+                if state["proposed_posture"] == "design_adequate"
+                and not state["prompt_injection_detected"]
+                else state["proposed_posture"]
+            )
+            rpc_resp = self.mcp.call_tool(
+                "record_audit_decision",
+                {
+                    "thread_id": state["thread_id"],
+                    "control_code": control_code,
+                    "posture": final_posture,
+                    "approved": True,
+                    "reviewer": reviewer,
+                    "note": note,
+                    "citations": state["citations"],
+                },
+                role=caller_role,
+                human_approved=True,
+            )
+            if "error" in rpc_resp:
+                err = rpc_resp["error"]
+                mcp_calls.append(
+                    {
+                        "tool": "record_audit_decision",
+                        "role": caller_role,
+                        "ok": False,
+                        "error": err,
+                    }
+                )
+                status, final_posture_out = "permission_denied", state["proposed_posture"]
+                answer = (
+                    f"RBAC Enforcement Blocked Recording ({err['data']['reason']}): "
+                    f"{err['message']}"
+                )
+            else:
+                mcp_calls.append(
+                    {
+                        "tool": "record_audit_decision",
+                        "role": caller_role,
+                        "ok": True,
+                        "decision_id": rpc_resp["result"]["structuredContent"]["decision"]["id"],
+                    }
+                )
+                status, final_posture_out = "approved_recorded", final_posture
+                answer = (
+                    f"Human Audit Decision Recorded by {reviewer} (`{final_posture}` for "
+                    f"{control_code}). Note: {note or 'Verified against grounded evidence.'}\n\n"
+                    f"{state['candidate_answer']}"
+                )
+        else:
+            self.db.insert_audit_decision(
+                thread_id=state["thread_id"],
+                control_code=control_code,
+                posture=state["proposed_posture"],
+                approved=False,
+                reviewer=reviewer,
+                note=note or "Rejected during human-in-the-loop review.",
+                citations=state["citations"],
+            )
+            status, final_posture_out = "rejected", state["proposed_posture"]
+            answer = (
+                f"Audit Approval Rejected by {reviewer} for {control_code}. "
+                f"Posture remains `{state['proposed_posture']}`. Reason: {note or 'Not approved.'}"
+            )
+
+        latency = round((time.perf_counter() - t0) * 1000.0, 2)
+        self.tracer.record_span(
+            state["trace_id"],
+            name="human_approval_gate",
+            kind="human_gate",
+            status=status,
+            latency_ms=latency,
+            metadata={"approved": approved, "reviewer": reviewer, "role": caller_role},
+        )
+        events = [
+            *state["node_events"],
+            {
+                "node": "human_approval_gate",
+                "status": status,
+                "approved": approved,
+                "reviewer": reviewer,
+                "latency_ms": latency,
+            },
+        ]
+        return {
+            "human_decision": decision,
+            "proposed_posture": final_posture_out,
+            "final_status": status,
+            "final_answer": answer,
+            "mcp_calls": mcp_calls,
+            "step_count": state["step_count"] + 1,
+            "node_events": events,
+        }
+
+    # --- Public Execution Helpers -------------------------------------------
+
+    def run_turn(
+        self,
+        query: str,
+        *,
+        thread_id: str | None = None,
+        role: str = "auditor",
+        history: list[dict[str, str]] | None = None,
+        require_approval: bool | None = None,
+        control_code: str | None = None,
+        force_ungrounded_test: bool = False,
+    ) -> dict[str, Any]:
+        """Run one audit turn through LangGraph, returning final answer or HITL interrupt state."""
+        t0 = time.perf_counter()
+        tid = thread_id or f"thr-{uuid.uuid4().hex[:10]}"
+        trace_id = self.tracer.start_trace(
+            thread_id=tid,
+            query=query,
+            prompt_version=PROMPT_VERSION,
+            model=self.settings.effective_model,
+        )
+        init_state: AuditState = {
+            "thread_id": tid,
+            "trace_id": trace_id,
+            "query": query,
+            "role": role,
+            "history": list(history or []),
+            "require_approval": require_approval,
+            "control_code": control_code,
+            "intent": "qa_only",
+            "step_count": 0,
+            "max_steps": self.settings.max_agent_steps,
+            "retry_count": 0,
+            "retrieved_chunks": [],
+            "rerank_summary": [],
+            "policy_info": None,
+            "context_metrics": {},
+            "mcp_calls": [],
+            "candidate_answer": "",
+            "proposed_posture": "insufficient_evidence",
+            "citations": [],
+            "prompt_injection_detected": False,
+            "critic_passed": False,
+            "critic_feedback": "",
+            "human_decision": None,
+            "final_status": "running",
+            "final_answer": "",
+            "node_events": [],
+            "total_tokens": 0,
+            "estimated_cost_usd": 0.0,
+            "force_ungrounded_test": force_ungrounded_test,
+        }
+        config = {"configurable": {"thread_id": tid}}
+        self.graph.invoke(init_state, config=config)
+        return self._finalize_response(tid, trace_id, t0)
+
+    def resume_thread(
+        self,
+        thread_id: str,
+        *,
+        approved: bool,
+        reviewer: str = "Lead Auditor",
+        note: str = "",
+        role: str = "auditor",
+    ) -> dict[str, Any]:
+        """Resume a SqliteSaver-checkpointed interrupted thread using Command(resume=...)."""
+        t0 = time.perf_counter()
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = self.graph.get_state(config)
+        if not snapshot or not snapshot.values:
+            raise KeyError(f"Unknown or uncheckpointed thread_id: {thread_id}")
+        trace_id = str(snapshot.values.get("trace_id") or "")
+        resume_payload = {
+            "approved": approved,
+            "reviewer": reviewer,
+            "note": note,
+            "role": role,
+        }
+        self.graph.invoke(Command(resume=resume_payload), config=config)
+        return self._finalize_response(thread_id, trace_id, t0)
+
+    def _finalize_response(self, thread_id: str, trace_id: str, t0: float) -> dict[str, Any]:
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = self.graph.get_state(config)
+        values = dict(snapshot.values)
+        interrupts = getattr(snapshot, "interrupts", ()) or ()
+        interrupt_payload = interrupts[0].value if interrupts else None
+
+        status = (
+            "awaiting_approval"
+            if interrupt_payload is not None
+            else values.get("final_status", "completed")
+        )
+        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        human_approved = status == "approved_recorded"
+        posture = str(values.get("proposed_posture", "insufficient_evidence"))
+
+        result = {
+            "thread_id": thread_id,
+            "trace_id": trace_id,
+            "status": status,
+            "interrupted": interrupt_payload is not None,
+            "interrupt_payload": interrupt_payload,
+            "control_code": values.get("control_code"),
+            "intent": values.get("intent"),
+            "proposed_posture": posture,
+            "dashboard_posture": posture_to_dashboard_color(posture, human_approved=human_approved),
+            "answer": values.get("final_answer") or values.get("candidate_answer", ""),
+            "citations": values.get("citations", []),
+            "prompt_injection_detected": bool(values.get("prompt_injection_detected")),
+            "critic_passed": bool(values.get("critic_passed")),
+            "critic_feedback": values.get("critic_feedback", ""),
+            "retry_count": int(values.get("retry_count", 0)),
+            "context_metrics": values.get("context_metrics", {}),
+            "rerank_summary": values.get("rerank_summary", []),
+            "mcp_calls": values.get("mcp_calls", []),
+            "node_events": values.get("node_events", []),
+            "total_tokens": int(values.get("total_tokens", 0)),
+            "estimated_cost_usd": float(values.get("estimated_cost_usd", 0.0)),
+            "latency_ms": latency_ms,
+        }
+        if trace_id:
+            self.tracer.finish_trace(
+                trace_id,
+                status=status,
+                total_tokens=result["total_tokens"],
+                estimated_cost_usd=result["estimated_cost_usd"],
+                latency_ms=latency_ms,
+            )
+        self.db.upsert_agent_thread(
+            thread_id=thread_id,
+            status=status,
+            control_code=result["control_code"],
+            query=str(values.get("query", "")),
+            interrupt_payload=interrupt_payload,
+            result=result,
+        )
+        return result
+
+    @staticmethod
+    def _detect_control_code(query: str) -> str | None:
+        match = _CONTROL_RE.search(query)
+        if match:
+            return match.group(1).upper()
+        q_lower = query.lower()
+        for keywords, code in _TOPIC_CONTROL_HINTS:
+            if any(kw in q_lower for kw in keywords):
+                return code
+        return None

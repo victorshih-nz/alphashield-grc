@@ -39,7 +39,24 @@ _OUT_OF_SCOPE_TERMS = (
     "antarctica",
     "2027",
 )
-_CHUNK_REF_RE = re.compile(r"\[([A-Z]+-[A-Z]+-\d+-c\d+)")
+_CHUNK_REF_RE = re.compile(
+    r"\b([A-Za-z]{2,8}(?:-[A-Za-z0-9]{2,10})+-c\d{2,3})\b"
+)
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.S | re.I)
+_POSTURE_LINE_RE = re.compile(
+    r"(?:^|\n)\s*(?:\*\*)?Posture(?:\*\*)?\s*:\s*`?([a-z_]+)`?", re.I
+)
+_VALID_POSTURES = frozenset(
+    {
+        "design_adequate",
+        "evidence_stale",
+        "insufficient_evidence",
+        "ineffective",
+        "review_required",
+        "out_of_scope",
+        "green",
+    }
+)
 
 
 def estimate_cost_usd(input_tokens: int, output_tokens: int) -> float:
@@ -148,16 +165,19 @@ class LLMClient:
             payload = {
                 "model": self.settings.effective_model,
                 "stream": False,
+                "think": False,
+                "options": {"temperature": 0.1, "num_predict": 420},
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},
                 ],
             }
-            with httpx.Client(timeout=45.0) as client:
+            with httpx.Client(timeout=90.0) as client:
                 resp = client.post(url, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
-            text = str(data.get("message", {}).get("content", "")).strip()
+            raw_content = str(data.get("message", {}).get("content", ""))
+            text = _THINK_BLOCK_RE.sub("", raw_content).strip()
             in_tok = int(
                 data.get("prompt_eval_count") or estimate_tokens(system_prompt + user_prompt)
             )
@@ -203,30 +223,58 @@ class LLMClient:
         retries: int,
         t0: float,
     ) -> LLMResult:
+        clean_text = _THINK_BLOCK_RE.sub("", raw_text).strip()
         chunk_map = {str(c["chunk_id"]): c for c in chunks}
-        cited_ids = [cid for cid in _CHUNK_REF_RE.findall(raw_text) if cid in chunk_map]
-        if not cited_ids and chunks:
-            cited_ids = [str(c["chunk_id"]) for c in chunks[:2]]
-        citations = [self._make_citation(chunk_map[cid]) for cid in dict.fromkeys(cited_ids)]
 
-        lower = raw_text.lower()
+        # Preserve BOTH grounded and fabricated chunk IDs so critic_verifier catches real
+        # LLM hallucinations instead of silently masking or fabricating fallback citations.
+        raw_cited_ids = list(dict.fromkeys(_CHUNK_REF_RE.findall(clean_text)))
+        citations: list[dict[str, str]] = []
+        for cid in raw_cited_ids:
+            if cid in chunk_map:
+                citations.append(self._make_citation(chunk_map[cid]))
+            else:
+                citations.append(
+                    {
+                        "chunk_id": cid,
+                        "doc_id": "UNGROUNDED",
+                        "doc_title": "Unverified Citation",
+                        "locator": "unverified",
+                        "quote": "",
+                    }
+                )
+
+        # Prefer explicit `Posture: <label>` header; fall back to semantic keyword rules.
+        parsed_posture: str | None = None
+        posture_match = _POSTURE_LINE_RE.search(clean_text)
+        if posture_match:
+            candidate = posture_match.group(1).strip().lower()
+            if candidate in _VALID_POSTURES:
+                parsed_posture = "design_adequate" if candidate == "green" else candidate
+
+        lower = clean_text.lower()
         if prompt_injection_detected:
             posture = "review_required"
+        elif parsed_posture is not None:
+            posture = parsed_posture
+        elif not chunks or "out_of_scope" in lower or "out of scope" in lower:
+            posture = "out_of_scope"
         elif any(w in lower for w in ("contradict", "conflict", "30-day", "ineffective", "breach")):
             posture = "ineffective"
         elif any(w in lower for w in ("stale", "2024-01-15", "expired", "overdue")):
             posture = "evidence_stale"
-        elif any(w in lower for w in ("missing", "insufficient", "no operational", "untested")):
+        elif any(
+            w in lower
+            for w in ("insufficient_evidence", "missing", "insufficient", "no operational")
+        ):
             posture = "insufficient_evidence"
-        elif not chunks:
-            posture = "out_of_scope"
         else:
             # Never emit green from any LLM—human approval gate is mandatory.
             posture = "design_adequate"
 
         total_tok = in_tok + out_tok
         return LLMResult(
-            answer=raw_text,
+            answer=clean_text,
             proposed_posture=posture,
             citations=citations,
             input_tokens=in_tok,

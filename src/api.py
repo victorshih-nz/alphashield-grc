@@ -21,6 +21,7 @@ from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -133,6 +134,13 @@ class AgentResumeRequest(BaseModel):
     reviewer: str = Field(default="Lead Auditor", min_length=1, max_length=128)
     note: str = Field(default="", max_length=2000)
     role: str = Field(default="auditor", max_length=32)
+    expected_checkpoint_id: str | None = Field(default=None, max_length=128)
+    expected_payload_sha256: str | None = Field(default=None, max_length=128)
+
+
+class EvalRunRequest(BaseModel):
+    provider: str | None = Field(default=None, max_length=32)
+    model: str | None = Field(default=None, max_length=128)
 
 
 class RagSearchRequest(BaseModel):
@@ -303,6 +311,8 @@ def create_app(
                         "type": "interrupt",
                         "thread_id": result["thread_id"],
                         "trace_id": result["trace_id"],
+                        "checkpoint_id": result.get("checkpoint_id", ""),
+                        "payload_sha256": result.get("payload_sha256", ""),
                         "control_code": result.get("control_code"),
                         "proposed_posture": result.get("proposed_posture"),
                         "citations": result.get("citations", []),
@@ -349,9 +359,13 @@ def create_app(
                 reviewer=payload.reviewer,
                 note=payload.note,
                 role=payload.role,
+                expected_checkpoint_id=payload.expected_checkpoint_id,
+                expected_payload_sha256=payload.expected_payload_sha256,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if res.get("status") == "permission_denied":
             raise HTTPException(
                 status_code=403,
@@ -365,6 +379,11 @@ def create_app(
     @app.get("/api/agent/threads")
     def list_agent_threads(limit: int = 30) -> dict[str, Any]:
         items = db.list_agent_threads(limit=max(1, min(100, limit)))
+        return {"items": items, "total": len(items)}
+
+    @app.get("/api/audit/decisions")
+    def list_audit_decisions(limit: int = 30) -> dict[str, Any]:
+        items = db.list_audit_decisions(limit=max(1, min(100, limit)))
         return {"items": items, "total": len(items)}
 
     # --- Documents & RAG / Rerank Lab ----------------------------------------
@@ -481,9 +500,61 @@ def create_app(
 
     # --- Golden 25-Case Eval & Bad Cases -------------------------------------
 
+    @app.get("/api/ollama/models")
+    def list_ollama_models() -> dict[str, Any]:
+        url = f"{cfg.ollama_base_url.rstrip('/')}/api/tags"
+        try:
+            with httpx.Client(timeout=1.5) as client:
+                resp = client.get(url)
+                resp.raise_for_status()
+                data = resp.json()
+            models = [
+                {
+                    "name": str(m.get("name", "")),
+                    "size_gb": round(float(m.get("size", 0)) / (1024**3), 2),
+                }
+                for m in (data.get("models") or [])
+                if m.get("name")
+            ]
+            return {"available": True, "base_url": cfg.ollama_base_url, "models": models}
+        except Exception:
+            return {"available": False, "base_url": cfg.ollama_base_url, "models": []}
+
     @app.post("/api/eval/run")
-    async def eval_run() -> dict[str, Any]:
-        return await asyncio.to_thread(run_golden_eval, db, rag, runtime)
+    async def eval_run(payload: EvalRunRequest | None = None) -> dict[str, Any]:
+        req_provider = (payload.provider or "").strip().lower() if payload else ""
+        req_model = (payload.model or "").strip() if payload else ""
+
+        if not req_provider or (req_provider == cfg.llm_provider and not req_model):
+            return await asyncio.to_thread(run_golden_eval, db, rag, runtime)
+
+        if req_provider not in {"fake", "ollama"}:
+            raise HTTPException(
+                status_code=422,
+                detail="Unsupported eval provider. Allowed: 'fake', 'ollama'.",
+            )
+
+        scoped_updates: dict[str, Any] = {"llm_provider": req_provider}
+        if req_model:
+            if req_provider == "ollama":
+                scoped_updates["ollama_model"] = req_model
+                scoped_updates["llm_model"] = "fake-grc-v1"
+            else:
+                scoped_updates["llm_model"] = req_model
+
+        scoped_cfg = cfg.model_copy(update=scoped_updates)
+        scoped_runtime = AuditAgentRuntime(
+            settings=scoped_cfg,
+            db=db,
+            mcp_server=mcp,
+            llm_client=LLMClient(scoped_cfg),
+            context_manager=ctx_mgr,
+            tracer=tracer,
+        )
+        try:
+            return await asyncio.to_thread(run_golden_eval, db, rag, scoped_runtime)
+        finally:
+            scoped_runtime.close()
 
     @app.get("/api/eval/latest")
     def eval_latest() -> dict[str, Any]:
@@ -491,6 +562,11 @@ def create_app(
         if latest is None:
             return {"run": None}
         return latest
+
+    @app.get("/api/eval/runs")
+    def eval_runs(limit: int = 10) -> dict[str, Any]:
+        items = db.list_eval_runs(limit=max(1, min(20, limit)))
+        return {"items": items, "total": len(items)}
 
     # --- Traces & MCP JSON-RPC 2.0 -------------------------------------------
 

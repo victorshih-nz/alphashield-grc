@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS controls (
 CREATE TABLE IF NOT EXISTS audit_decisions (
     id TEXT PRIMARY KEY,
     thread_id TEXT NOT NULL,
+    checkpoint_id TEXT NOT NULL DEFAULT '',
+    payload_sha256 TEXT NOT NULL DEFAULT '',
     control_code TEXT NOT NULL,
     posture TEXT NOT NULL,
     approved INTEGER NOT NULL,
@@ -145,7 +147,30 @@ class Database:
             self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.execute("PRAGMA busy_timeout=5000;")
             self._conn.executescript(SCHEMA_SQL)
+            self._ensure_migrations()
             self._conn.commit()
+
+    def _ensure_migrations(self) -> None:
+        """Idempotently add v1.1 immutable audit columns on pre-existing SQLite databases."""
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(audit_decisions)").fetchall()
+        }
+        if "checkpoint_id" not in cols:
+            self._conn.execute(
+                "ALTER TABLE audit_decisions ADD COLUMN checkpoint_id TEXT NOT NULL DEFAULT ''"
+            )
+        if "payload_sha256" not in cols:
+            self._conn.execute(
+                "ALTER TABLE audit_decisions ADD COLUMN payload_sha256 TEXT NOT NULL DEFAULT ''"
+            )
+        self._conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_audit_decisions_thread_checkpoint
+            ON audit_decisions(thread_id, checkpoint_id)
+            WHERE checkpoint_id != ''
+            """
+        )
 
     def close(self) -> None:
         with self._lock:
@@ -342,6 +367,8 @@ class Database:
         self,
         *,
         thread_id: str,
+        checkpoint_id: str = "",
+        payload_sha256: str = "",
         control_code: str,
         posture: str,
         approved: bool,
@@ -352,6 +379,8 @@ class Database:
         record = {
             "id": f"dec-{uuid.uuid4().hex[:12]}",
             "thread_id": thread_id,
+            "checkpoint_id": checkpoint_id,
+            "payload_sha256": payload_sha256,
             "control_code": control_code,
             "posture": posture,
             "approved": 1 if approved else 0,
@@ -364,14 +393,35 @@ class Database:
             self._conn.execute(
                 """
                 INSERT INTO audit_decisions
-                    (id, thread_id, control_code, posture, approved, reviewer,
-                     note, citations_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, thread_id, checkpoint_id, payload_sha256, control_code, posture,
+                     approved, reviewer, note, citations_json, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 tuple(record.values()),
             )
             self._conn.commit()
         return {**record, "approved": approved, "citations": citations}
+
+    def get_audit_decision_by_checkpoint(
+        self, thread_id: str, checkpoint_id: str
+    ) -> dict[str, Any] | None:
+        if not checkpoint_id:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT * FROM audit_decisions
+                WHERE thread_id = ? AND checkpoint_id = ?
+                LIMIT 1
+                """,
+                (thread_id, checkpoint_id),
+            ).fetchone()
+            if not row:
+                return None
+            item = dict(row)
+            item["approved"] = bool(item["approved"])
+            item["citations"] = json.loads(item.pop("citations_json"))
+            return item
 
     def list_audit_decisions(self, limit: int = 50) -> list[dict[str, Any]]:
         with self._lock:

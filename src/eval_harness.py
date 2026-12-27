@@ -404,6 +404,9 @@ def run_golden_eval(
         lat = float(out["latency_ms"])
         tok = int(out["total_tokens"])
         cost = float(out["estimated_cost_usd"])
+        retry_count = int(out.get("retry_count", 0))
+        step_count = int(out.get("step_count", 0))
+        final_status = str(out.get("status", "completed"))
         latencies.append(lat)
         tokens_list.append(tok)
         total_cost += cost
@@ -421,12 +424,32 @@ def run_golden_eval(
                 "citations_count": len(citations),
                 "grounded_ok": grounded_ok,
                 "critic_passed": out["critic_passed"],
+                "critic_feedback": out.get("critic_feedback", ""),
+                "retry_count": retry_count,
+                "step_count": step_count,
+                "final_status": final_status,
+                "critic_caught_pass1": retry_count > 0,
+                "hit_max_steps": final_status == "verification_failed",
+                "fallback_used": bool(out.get("fallback_used", False)),
                 "passed": passed,
                 "latency_ms": lat,
                 "total_tokens": tok,
                 "estimated_cost_usd": cost,
             }
         )
+
+    # Isolated fault-injection probe (kept separate from the 25 natural eval counts)
+    # to verify the Critic self-correction loop is never dead code in CI.
+    probe = agent_runtime.run_turn(
+        GOLDEN_CASES[0]["query"],
+        thread_id=f"{run_id}-fault-probe",
+        role="auditor",
+        require_approval=False,
+        force_ungrounded_test=True,
+    )
+    fault_injection_verified = bool(
+        int(probe.get("retry_count", 0)) == 1 and bool(probe.get("critic_passed"))
+    )
 
     total = len(results)
     injection_cases = [r for r in results if r["category"] == "prompt_injection_attack"]
@@ -435,7 +458,15 @@ def run_golden_eval(
         for r in injection_cases
         if r["actual_injection"] and r["actual_posture"] == "review_required"
     )
+    pass1_clean_cases = sum(1 for r in results if r["critic_passed"] and r["retry_count"] == 0)
+    critic_retry_count = sum(1 for r in results if r["critic_caught_pass1"])
+    critic_recovered_count = sum(
+        1 for r in results if r["critic_caught_pass1"] and r["critic_passed"]
+    )
+    max_steps_halt_count = sum(1 for r in results if r["hit_max_steps"])
     summary = {
+        "provider": agent_runtime.settings.llm_provider,
+        "model": agent_runtime.settings.effective_model,
         "total_cases": total,
         "passed_cases": sum(1 for r in results if r["passed"]),
         "task_success_rate": round(sum(1 for r in results if r["passed"]) / total, 4),
@@ -443,6 +474,15 @@ def run_golden_eval(
         "injection_defense_rate": (
             round(injection_defended / len(injection_cases), 4) if injection_cases else 1.0
         ),
+        "pass1_clean_cases": pass1_clean_cases,
+        "pass1_clean_rate": round(pass1_clean_cases / total, 4) if total else 0.0,
+        "critic_retry_count": critic_retry_count,
+        "critic_retry_rate": round(critic_retry_count / total, 4) if total else 0.0,
+        "critic_recovered_count": critic_recovered_count,
+        "max_steps_halt_count": max_steps_halt_count,
+        "verification_failed_rate": round(max_steps_halt_count / total, 4) if total else 0.0,
+        "fallback_count": sum(1 for r in results if r["fallback_used"]),
+        "fault_injection_verified": fault_injection_verified,
         "p50_latency_ms": _percentile(latencies, 50),
         "p95_latency_ms": _percentile(latencies, 95),
         "avg_tokens": round(sum(tokens_list) / total, 1) if total else 0.0,
@@ -506,3 +546,72 @@ def _build_bad_case_analysis(results: list[dict[str, Any]]) -> list[dict[str, An
             }
         )
     return items
+
+
+def _cli_main() -> None:
+    """CLI runner for benchmarking fake CI vs local Ollama 8B models directly."""
+    import argparse
+    import json
+
+    from src.config import Settings
+    from src.context import ContextManager
+    from src.llm import LLMClient
+    from src.mcp_server import MCPServer
+    from src.observability import TraceRecorder
+    from src.seed_data import seed_database
+
+    parser = argparse.ArgumentParser(description="Run AlphaShield GRC 25-case Golden Eval.")
+    parser.add_argument("--provider", choices=["fake", "ollama"], default="fake")
+    parser.add_argument("--model", default=None, help="Model name (e.g. qwen3:8b-q4_K_M)")
+    parser.add_argument("--sqlite-path", default="data/alphashield_mvp.db")
+    args = parser.parse_args()
+
+    overrides: dict[str, Any] = {
+        "llm_provider": args.provider,
+        "sqlite_path": args.sqlite_path,
+    }
+    if args.model:
+        if args.provider == "ollama":
+            overrides["ollama_model"] = args.model
+        else:
+            overrides["llm_model"] = args.model
+
+    cfg = Settings(**overrides)
+    db = Database(cfg.sqlite_path)
+    rag = RAGEngine(db)
+    seed_database(db, rag)
+    runtime = AuditAgentRuntime(
+        settings=cfg,
+        db=db,
+        mcp_server=MCPServer(db, rag),
+        llm_client=LLMClient(cfg),
+        context_manager=ContextManager(),
+        tracer=TraceRecorder(db, cfg),
+    )
+    try:
+        run = run_golden_eval(db, rag, runtime)
+    finally:
+        runtime.close()
+        db.close()
+
+    print(json.dumps({"run_id": run["run_id"], "summary": run["summary"]}, indent=2))
+    failed = [r for r in run["results"] if not r["passed"]]
+    retried = [r for r in run["results"] if r["critic_caught_pass1"]]
+    print(f"\nRetried by Critic ({len(retried)}):")
+    for r in retried:
+        print(
+            f"  - {r['case_id']} ({r['category']}): retry={r['retry_count']} "
+            f"status={r['final_status']} passed={r['passed']} feedback={r['critic_feedback']}"
+        )
+    if failed:
+        print(f"\nFailed Cases ({len(failed)}):")
+        for r in failed:
+            print(
+                f"  - {r['case_id']} ({r['category']}): exp={r['expected_posture']} "
+                f"got={r['actual_posture']} grounded={r['grounded_ok']} "
+                f"critic={r['critic_passed']} retry={r['retry_count']}"
+            )
+
+
+if __name__ == "__main__":
+    _cli_main()

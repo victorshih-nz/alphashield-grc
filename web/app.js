@@ -414,10 +414,14 @@ function switchTab(tabKey) {
 
   if (tabKey === "rag") {
     loadDocuments();
-  } else if (tabKey === "eval" && !state.evalData.loaded) {
-    loadLatestEval();
+  } else if (tabKey === "eval") {
+    loadOllamaModels();
+    if (!state.evalData.loaded) {
+      loadLatestEval();
+    }
   } else if (tabKey === "traces") {
     loadTraces();
+    loadAuditDecisions();
     if (!state.mcp.loaded) {
       mcpListTools({ silent: true });
     }
@@ -787,6 +791,8 @@ function renderInterruptCard(rawPayload) {
 
   const inner = rawPayload.interrupt_payload || rawPayload.payload || rawPayload;
   const threadId = rawPayload.thread_id || inner.thread_id || state.agent.threadId;
+  const checkpointId = inner.checkpoint_id || rawPayload.checkpoint_id || "";
+  const payloadSha256 = inner.payload_sha256 || rawPayload.payload_sha256 || "";
   const action = inner.action || inner.tool || "record_audit_decision";
   const controlCode = inner.control_code || rawPayload.control_code || state.agent.activeControl || "GENERAL";
   const posture = inner.proposed_posture || inner.posture || rawPayload.proposed_posture || rawPayload.posture || "amber";
@@ -802,6 +808,8 @@ function renderInterruptCard(rawPayload) {
 
   state.agent.pendingInterrupt = {
     thread_id: threadId,
+    checkpoint_id: checkpointId,
+    payload_sha256: payloadSha256,
     action,
     control_code: controlCode,
     posture,
@@ -814,6 +822,16 @@ function renderInterruptCard(rawPayload) {
   $("hitl-control").textContent = controlCode;
   $("hitl-posture-wrap").innerHTML = `<span class="pill ${posturePillClass(posture)}">${escapeHtml(String(posture).toUpperCase())}</span>`;
   $("hitl-active-role").textContent = state.role;
+  const cpEl = $("hitl-checkpoint-id");
+  if (cpEl) {
+    cpEl.textContent = checkpointId ? `${checkpointId.slice(0, 18)}…` : "—";
+    cpEl.title = checkpointId || "";
+  }
+  const shaEl = $("hitl-payload-sha");
+  if (shaEl) {
+    shaEl.textContent = payloadSha256 ? payloadSha256.slice(0, 16) : "—";
+    shaEl.title = payloadSha256 || "";
+  }
   $("hitl-rbac-warning").hidden = state.role !== "read_only";
   $("hitl-summary").innerHTML = renderMarkdownSafe(summary);
 
@@ -869,6 +887,8 @@ async function resumeInterrupt(approved) {
         reviewer,
         note,
         role: state.role,
+        expected_checkpoint_id: pending.checkpoint_id || null,
+        expected_payload_sha256: pending.payload_sha256 || null,
       }),
     });
 
@@ -946,10 +966,13 @@ async function resumeInterrupt(approved) {
 
     resultBox.className = approved ? "hitl-result alert-success" : "hitl-result alert-warn";
     const decId = decision && decision.id ? ` (ID: ${decision.id})` : "";
+    const pinnedCp = (decision && decision.checkpoint_id) || res.checkpoint_id || pending.checkpoint_id || "";
+    const pinnedSha = (decision && decision.payload_sha256) || res.payload_sha256 || pending.payload_sha256 || "";
     resultBox.innerHTML = `
       <strong>${approved ? "Approved & Resumed" : "Rejected & Resumed"}</strong>${escapeHtml(decId)}
       · Status: <span class="mono">${escapeHtml(finalStatus)}</span>
       · Reviewer: <span class="mono">${escapeHtml(reviewer)}</span>
+      ${pinnedCp ? `<br>Pinned Checkpoint: <span class="mono">${escapeHtml(pinnedCp.slice(0, 20))}</span> · SHA-256: <span class="mono">${escapeHtml(pinnedSha.slice(0, 16))}</span>` : ""}
       ${note ? `<br>Note: ${escapeHtml(note)}` : ""}
     `;
     resultBox.hidden = false;
@@ -957,6 +980,7 @@ async function resumeInterrupt(approved) {
     state.agent.pendingInterrupt = null;
     showToast(approved ? "Checkpoint approved & MCP decision recorded." : "Checkpoint rejected & thread closed.", approved ? "success" : "warn");
     refreshThreads({ autoOpenPaused: false });
+    loadAuditDecisions();
     refreshHealth();
   } catch (err) {
     resultBox.className = "hitl-result alert-error";
@@ -1784,25 +1808,50 @@ async function loadLatestEval() {
   }
 }
 
+async function loadOllamaModels() {
+  const sel = $("eval-provider-select");
+  if (!sel) return;
+  try {
+    const data = await apiFetch("/api/ollama/models");
+    const currentVal = sel.value || "fake::fake-grc-v1";
+    const options = ['<option value="fake::fake-grc-v1">Deterministic CI (fake)</option>'];
+    if (data && data.available && Array.isArray(data.models)) {
+      for (const m of data.models) {
+        const label = `Ollama · ${m.name}${m.size_gb ? ` (${m.size_gb} GB)` : ""}`;
+        options.push(`<option value="ollama::${escapeHtml(m.name)}">${escapeHtml(label)}</option>`);
+      }
+    }
+    sel.innerHTML = options.join("");
+    if ([...sel.options].some((o) => o.value === currentVal)) {
+      sel.value = currentVal;
+    }
+  } catch {
+    // Keep default deterministic CI option.
+  }
+}
+
 async function runGoldenEval() {
   if (state.evalData.running) return;
   state.evalData.running = true;
   const btn = $("btn-run-eval");
+  const sel = $("eval-provider-select");
+  const rawVal = (sel && sel.value) || "fake::fake-grc-v1";
+  const [provider, model] = rawVal.split("::");
   btn.disabled = true;
-  btn.textContent = "Running 25-Case Benchmark…";
+  btn.textContent = provider === "ollama" ? `Running Ollama (${model})…` : "Running 25-Case Benchmark…";
 
   try {
     const data = await apiFetch("/api/eval/run", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({}),
+      body: JSON.stringify({ provider, model }),
     });
     const run = data && (data.run || data);
     state.evalData.latestRun = run;
     state.evalData.loaded = true;
     renderEvalDashboard(run);
     refreshHealth();
-    showToast("25-case golden evaluation completed.", "success");
+    showToast(`25-case evaluation completed (${provider}:${model}).`, "success");
   } catch (err) {
     showToast(`Evaluation failed: ${err.message}`, "error");
   } finally {
@@ -1849,6 +1898,43 @@ function renderEvalDashboard(run) {
   $("kpi-p95").textContent = formatMs(p95);
   $("kpi-cost").textContent = avgTok !== undefined ? `${formatNum(Math.round(avgTok))} tok` : formatCost(totalCost);
   $("kpi-cost-sub").textContent = `Est. total cost ${formatCost(totalCost)}`;
+
+  // Critic Verifier Pass-1 Catch vs max_steps Telemetry
+  const provLabel = `${summary.provider || "fake"} · ${summary.model || "fake-grc-v1"}`;
+  const provBadge = $("eval-provider-badge");
+  if (provBadge) provBadge.textContent = provLabel;
+  const probeBadge = $("eval-fault-probe-badge");
+  if (probeBadge) {
+    if (summary.fault_injection_verified === true) {
+      probeBadge.textContent = "Fault Probe: VERIFIED (Pass 1 Caught → Pass 2 Recovered)";
+      probeBadge.className = "pill pill-green mono";
+    } else if (summary.fault_injection_verified === false) {
+      probeBadge.textContent = "Fault Probe: FAILED";
+      probeBadge.className = "pill pill-red mono";
+    } else {
+      probeBadge.textContent = "Fault Probe: n/a";
+      probeBadge.className = "pill pill-grey mono";
+    }
+  }
+  const pass1El = $("kpi-pass1-clean");
+  if (pass1El) {
+    const p1Cases = summary.pass1_clean_cases ?? passedCases;
+    pass1El.textContent = `${formatPct(summary.pass1_clean_rate ?? (totalCases ? p1Cases / totalCases : 0))} (${p1Cases}/${totalCases})`;
+  }
+  const retriesEl = $("kpi-critic-retries");
+  if (retriesEl) {
+    const rc = summary.critic_retry_count ?? 0;
+    retriesEl.textContent = `${formatPct(summary.critic_retry_rate ?? 0)} (${rc}/${totalCases})`;
+  }
+  const recovEl = $("kpi-critic-recovered");
+  if (recovEl) {
+    recovEl.textContent = `${summary.critic_recovered_count ?? 0} / ${summary.critic_retry_count ?? 0}`;
+  }
+  const haltsEl = $("kpi-maxsteps-halts");
+  if (haltsEl) {
+    const hc = summary.max_steps_halt_count ?? 0;
+    haltsEl.textContent = `${formatPct(summary.verification_failed_rate ?? 0)} (${hc}/${totalCases})`;
+  }
 
   // 4-Mode Ablation Table (with CSP-compliant <progress> bars)
   const ablationBody = $("eval-ablation-tbody");
@@ -1972,7 +2058,7 @@ function renderEvalCasesTable() {
   $("eval-filter-count").textContent = `${filtered.length} / ${allCases.length} shown`;
 
   if (!filtered.length) {
-    tbody.innerHTML = '<tr><td colspan="9" class="table-empty">No cases match the current filters.</td></tr>';
+    tbody.innerHTML = '<tr><td colspan="10" class="table-empty">No cases match the current filters.</td></tr>';
     return;
   }
 
@@ -1984,6 +2070,13 @@ function renderEvalCasesTable() {
       const rec = c.recall_at_3 ?? c.recall_hit;
       const expected = c.expected_posture || c.expected || "—";
       const actual = c.actual_posture || c.actual || "—";
+      const retryCount = Number(c.retry_count ?? 0);
+      const hitMax = Boolean(c.hit_max_steps);
+      const retryBadge = hitMax
+        ? '<span class="pill pill-red mono">max_steps</span>'
+        : retryCount > 0
+        ? `<span class="pill pill-violet mono">${escapeHtml(retryCount)} retry</span>`
+        : '<span class="pill pill-grey mono">0</span>';
       const groundedCell =
         grounded === undefined || grounded === null
           ? "—"
@@ -2008,11 +2101,47 @@ function renderEvalCasesTable() {
           <td><span class="pill ${posturePillClass(actual)}">${escapeHtml(actual)}</span></td>
           <td>${groundedCell}</td>
           <td>${recallCell}</td>
+          <td>${retryBadge}</td>
           <td class="mono">${escapeHtml(formatMs(c.latency_ms))}</td>
           <td><span class="pill ${passed ? "pill-green" : "pill-red"}">${passed ? "PASS" : "FAIL"}</span></td>
         </tr>`;
     })
     .join("");
+}
+
+async function loadAuditDecisions() {
+  const tbody = $("audit-decisions-tbody");
+  const countPill = $("ledger-count-pill");
+  if (!tbody) return;
+  try {
+    const data = await apiFetch("/api/audit/decisions");
+    const items = Array.isArray(data) ? data : data.items || [];
+    if (countPill) {
+      countPill.textContent = `${items.length} decision${items.length === 1 ? "" : "s"}`;
+    }
+    if (!items.length) {
+      tbody.innerHTML = '<tr><td colspan="7" class="table-empty">No human-approved audit decisions recorded yet.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = items
+      .map((d) => {
+        const cp = d.checkpoint_id || "—";
+        const sha = d.payload_sha256 || "—";
+        return `
+          <tr>
+            <td class="mono">${escapeHtml(d.id || "")}</td>
+            <td class="mono">${escapeHtml(d.control_code || "")}</td>
+            <td><span class="pill ${posturePillClass(d.posture)}">${escapeHtml(d.posture || "")}</span></td>
+            <td><span class="pill ${d.approved ? "pill-green" : "pill-red"}">${d.approved ? "YES" : "NO"}</span></td>
+            <td>${escapeHtml(d.reviewer || "")}</td>
+            <td class="mono" title="${escapeHtml(cp)}">${escapeHtml(cp.length > 18 ? `${cp.slice(0, 18)}…` : cp)}</td>
+            <td class="mono" title="${escapeHtml(sha)}">${escapeHtml(sha.length > 16 ? sha.slice(0, 16) : sha)}</td>
+          </tr>`;
+      })
+      .join("");
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="7" class="table-empty">Failed to load audit ledger: ${escapeHtml(err.message)}</td></tr>`;
+  }
 }
 
 /* ==========================================================================
@@ -2591,6 +2720,8 @@ function bindEvents() {
 
   // Tab 4: Traces & MCP Lab
   $("btn-refresh-traces").addEventListener("click", loadTraces);
+  const btnDec = $("btn-refresh-decisions");
+  if (btnDec) btnDec.addEventListener("click", loadAuditDecisions);
   $("traces-list").addEventListener("click", (e) => {
     const btn = e.target.closest(".trace-item[data-trace-id]");
     if (!btn) return;

@@ -8,6 +8,8 @@ persisted in `SqliteSaver` gives crash-resilient, auditable human-in-the-loop go
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import sqlite3
 import time
@@ -54,6 +56,20 @@ def posture_to_dashboard_color(posture: str, *, human_approved: bool = False) ->
     return "grey"
 
 
+def compute_payload_sha256(payload: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 digest of the frozen human-approval payload."""
+    canonical = {
+        "thread_id": str(payload.get("thread_id", "")),
+        "control_code": str(payload.get("control_code", "")),
+        "proposed_posture": str(payload.get("proposed_posture", "")),
+        "candidate_answer": str(payload.get("candidate_answer", "")),
+        "citations": payload.get("citations") or [],
+        "prompt_injection_detected": bool(payload.get("prompt_injection_detected", False)),
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 class AuditState(TypedDict):
     """Typed LangGraph state persisted across nodes and SqliteSaver checkpoints."""
 
@@ -85,6 +101,7 @@ class AuditState(TypedDict):
     node_events: list[dict[str, Any]]
     total_tokens: int
     estimated_cost_usd: float
+    fallback_used: bool
     force_ungrounded_test: bool
 
 
@@ -201,11 +218,14 @@ class AuditAgentRuntime:
         search_data = search_resp.get("result", {}).get("structuredContent", {})
         raw_hits = list(search_data.get("hits") or [])
         # WHY: Relative-score cutoff drops low-relevance tail noise, preventing
-        # cross-document indirect prompt-injection bleed into unrelated controls.
+        # cross-document indirect prompt-injection bleed and out-of-scope false hits.
         if raw_hits:
             top_score = float(raw_hits[0].get("score", 0.0))
-            cutoff = max(0.18, top_score * 0.35)
-            hits = [h for h in raw_hits if float(h.get("score", 0.0)) >= cutoff] or raw_hits[:1]
+            if top_score < 0.14:
+                hits = []
+            else:
+                cutoff = max(0.18, top_score * 0.35)
+                hits = [h for h in raw_hits if float(h.get("score", 0.0)) >= cutoff] or raw_hits[:1]
         else:
             hits = []
         mcp_calls.append(
@@ -280,6 +300,7 @@ class AuditAgentRuntime:
             state["history"],
             control_info=state.get("policy_info"),
             max_context_tokens=self.settings.max_context_tokens,
+            critic_feedback=state["critic_feedback"] if state["retry_count"] > 0 else None,
         )
         injection_detected = len(built.injection_matches) > 0
         # Trigger intentional ungrounded test only on pass 0 so retry proves self-correction.
@@ -345,6 +366,7 @@ class AuditAgentRuntime:
             "estimated_cost_usd": round(
                 state["estimated_cost_usd"] + llm_res.estimated_cost_usd, 6
             ),
+            "fallback_used": bool(state.get("fallback_used") or llm_res.fallback_used),
             "step_count": state["step_count"] + 1,
             "node_events": events,
         }
@@ -369,6 +391,8 @@ class AuditAgentRuntime:
             issues.append("Empty assessment answer.")
         if posture != "out_of_scope" and state["retrieved_chunks"] and not citations:
             issues.append("In-scope assessment missing grounded evidence citations.")
+        if posture == "out_of_scope" and citations:
+            issues.append("Out-of-scope refusal must not include evidence citations.")
 
         passed = len(issues) == 0
         feedback = (
@@ -423,7 +447,7 @@ class AuditAgentRuntime:
 
     def _human_approval_gate(self, state: AuditState) -> dict[str, Any]:
         """Real LangGraph interrupt() checkpoint pausing for verified human auditor sign-off."""
-        interrupt_payload = {
+        interrupt_payload: dict[str, Any] = {
             "thread_id": state["thread_id"],
             "control_code": state.get("control_code") or "GENERAL",
             "proposed_posture": state["proposed_posture"],
@@ -433,6 +457,8 @@ class AuditAgentRuntime:
             "prompt_injection_detected": state["prompt_injection_detected"],
             "message": "Human auditor sign-off required before recording final audit posture.",
         }
+        payload_sha256 = compute_payload_sha256(interrupt_payload)
+        interrupt_payload["payload_sha256"] = payload_sha256
         # Execution halts here and checkpoints to SqliteSaver until Command(resume=...) runs.
         decision: dict[str, Any] = interrupt(interrupt_payload)
 
@@ -441,6 +467,7 @@ class AuditAgentRuntime:
         reviewer = str(decision.get("reviewer") or "Lead Auditor")
         note = str(decision.get("note") or "")
         caller_role = str(decision.get("role") or state["role"])
+        checkpoint_id = str(decision.get("checkpoint_id") or "")
         control_code = state.get("control_code") or "GENERAL"
         mcp_calls = list(state["mcp_calls"])
 
@@ -455,6 +482,8 @@ class AuditAgentRuntime:
                 "record_audit_decision",
                 {
                     "thread_id": state["thread_id"],
+                    "checkpoint_id": checkpoint_id,
+                    "payload_sha256": payload_sha256,
                     "control_code": control_code,
                     "posture": final_posture,
                     "approved": True,
@@ -481,23 +510,30 @@ class AuditAgentRuntime:
                     f"{err['message']}"
                 )
             else:
+                dec = rpc_resp["result"]["structuredContent"]["decision"]
                 mcp_calls.append(
                     {
                         "tool": "record_audit_decision",
                         "role": caller_role,
                         "ok": True,
-                        "decision_id": rpc_resp["result"]["structuredContent"]["decision"]["id"],
+                        "decision_id": dec["id"],
+                        "checkpoint_id": checkpoint_id,
+                        "payload_sha256": payload_sha256,
                     }
                 )
                 status, final_posture_out = "approved_recorded", final_posture
                 answer = (
                     f"Human Audit Decision Recorded by {reviewer} (`{final_posture}` for "
-                    f"{control_code}). Note: {note or 'Verified against grounded evidence.'}\n\n"
+                    f"{control_code}). Checkpoint: `{checkpoint_id[:16]}` · "
+                    f"SHA-256: `{payload_sha256[:12]}`. "
+                    f"Note: {note or 'Verified against grounded evidence.'}\n\n"
                     f"{state['candidate_answer']}"
                 )
         else:
             self.db.insert_audit_decision(
                 thread_id=state["thread_id"],
+                checkpoint_id=checkpoint_id,
+                payload_sha256=payload_sha256,
                 control_code=control_code,
                 posture=state["proposed_posture"],
                 approved=False,
@@ -518,7 +554,13 @@ class AuditAgentRuntime:
             kind="human_gate",
             status=status,
             latency_ms=latency,
-            metadata={"approved": approved, "reviewer": reviewer, "role": caller_role},
+            metadata={
+                "approved": approved,
+                "reviewer": reviewer,
+                "role": caller_role,
+                "checkpoint_id": checkpoint_id,
+                "payload_sha256": payload_sha256,
+            },
         )
         events = [
             *state["node_events"],
@@ -527,11 +569,13 @@ class AuditAgentRuntime:
                 "status": status,
                 "approved": approved,
                 "reviewer": reviewer,
+                "checkpoint_id": checkpoint_id,
+                "payload_sha256": payload_sha256,
                 "latency_ms": latency,
             },
         ]
         return {
-            "human_decision": decision,
+            "human_decision": {**decision, "payload_sha256": payload_sha256},
             "proposed_posture": final_posture_out,
             "final_status": status,
             "final_answer": answer,
@@ -591,6 +635,7 @@ class AuditAgentRuntime:
             "node_events": [],
             "total_tokens": 0,
             "estimated_cost_usd": 0.0,
+            "fallback_used": False,
             "force_ungrounded_test": force_ungrounded_test,
         }
         config = {"configurable": {"thread_id": tid}}
@@ -605,19 +650,55 @@ class AuditAgentRuntime:
         reviewer: str = "Lead Auditor",
         note: str = "",
         role: str = "auditor",
+        expected_checkpoint_id: str | None = None,
+        expected_payload_sha256: str | None = None,
     ) -> dict[str, Any]:
-        """Resume a SqliteSaver-checkpointed interrupted thread using Command(resume=...)."""
+        """Resume a SqliteSaver-checkpointed interrupted thread with drift protection."""
         t0 = time.perf_counter()
         config = {"configurable": {"thread_id": thread_id}}
         snapshot = self.graph.get_state(config)
         if not snapshot or not snapshot.values:
             raise KeyError(f"Unknown or uncheckpointed thread_id: {thread_id}")
+
+        frozen_checkpoint_id = str(
+            (snapshot.config or {}).get("configurable", {}).get("checkpoint_id") or ""
+        )
+        interrupts = getattr(snapshot, "interrupts", ()) or ()
+        frozen_payload = interrupts[0].value if interrupts else None
+        frozen_payload_sha256 = (
+            str(frozen_payload.get("payload_sha256") or "")
+            if isinstance(frozen_payload, dict)
+            else ""
+        )
+
+        # Fail-closed replay guard: once a checkpoint is finalized on audit_decisions,
+        # never mutate or double-write if the checkpoint is replayed later.
+        existing = self.db.get_audit_decision_by_checkpoint(thread_id, frozen_checkpoint_id)
+        if existing is not None:
+            raise ValueError(
+                f"CHECKPOINT_ALREADY_FINALIZED: checkpoint '{frozen_checkpoint_id}' already "
+                f"recorded decision '{existing['id']}' by {existing['reviewer']}; replay refused."
+            )
+
+        # Fail-closed drift guard: reject sign-off if checkpoint or payload drifted since review.
+        if expected_checkpoint_id and expected_checkpoint_id != frozen_checkpoint_id:
+            raise ValueError(
+                f"CHECKPOINT_DRIFT: reviewer inspected checkpoint '{expected_checkpoint_id}', "
+                f"but thread '{thread_id}' is now at '{frozen_checkpoint_id}'."
+            )
+        if expected_payload_sha256 and expected_payload_sha256 != frozen_payload_sha256:
+            raise ValueError(
+                f"PAYLOAD_DRIFT: reviewer payload digest '{expected_payload_sha256[:12]}' "
+                f"does not match frozen checkpoint digest '{frozen_payload_sha256[:12]}'."
+            )
+
         trace_id = str(snapshot.values.get("trace_id") or "")
         resume_payload = {
             "approved": approved,
             "reviewer": reviewer,
             "note": note,
             "role": role,
+            "checkpoint_id": frozen_checkpoint_id,
         }
         self.graph.invoke(Command(resume=resume_payload), config=config)
         return self._finalize_response(thread_id, trace_id, t0)
@@ -626,8 +707,16 @@ class AuditAgentRuntime:
         config = {"configurable": {"thread_id": thread_id}}
         snapshot = self.graph.get_state(config)
         values = dict(snapshot.values)
+        checkpoint_id = str(
+            (snapshot.config or {}).get("configurable", {}).get("checkpoint_id") or ""
+        )
         interrupts = getattr(snapshot, "interrupts", ()) or ()
-        interrupt_payload = interrupts[0].value if interrupts else None
+        raw_interrupt = interrupts[0].value if interrupts else None
+        interrupt_payload = (
+            dict(raw_interrupt) if isinstance(raw_interrupt, dict) else raw_interrupt
+        )
+        if isinstance(interrupt_payload, dict):
+            interrupt_payload["checkpoint_id"] = checkpoint_id
 
         status = (
             "awaiting_approval"
@@ -638,12 +727,33 @@ class AuditAgentRuntime:
         human_approved = status == "approved_recorded"
         posture = str(values.get("proposed_posture", "insufficient_evidence"))
 
+        human_dec = values.get("human_decision") or {}
+        payload_sha256 = (
+            str(interrupt_payload.get("payload_sha256") or "")
+            if isinstance(interrupt_payload, dict)
+            else str(human_dec.get("payload_sha256") or "")
+        )
+        pinned_checkpoint_id = (
+            checkpoint_id
+            if interrupt_payload is not None
+            else str(human_dec.get("checkpoint_id") or checkpoint_id)
+        )
+        decision_record = None
+        if status in {"approved_recorded", "rejected"}:
+            for dec in self.db.list_audit_decisions(limit=10):
+                if dec["thread_id"] == thread_id:
+                    decision_record = dec
+                    break
+
         result = {
             "thread_id": thread_id,
             "trace_id": trace_id,
+            "checkpoint_id": pinned_checkpoint_id,
+            "payload_sha256": payload_sha256,
             "status": status,
             "interrupted": interrupt_payload is not None,
             "interrupt_payload": interrupt_payload,
+            "decision": decision_record,
             "control_code": values.get("control_code"),
             "intent": values.get("intent"),
             "proposed_posture": posture,
@@ -654,12 +764,15 @@ class AuditAgentRuntime:
             "critic_passed": bool(values.get("critic_passed")),
             "critic_feedback": values.get("critic_feedback", ""),
             "retry_count": int(values.get("retry_count", 0)),
+            "step_count": int(values.get("step_count", 0)),
+            "max_steps": int(values.get("max_steps", self.settings.max_agent_steps)),
             "context_metrics": values.get("context_metrics", {}),
             "rerank_summary": values.get("rerank_summary", []),
             "mcp_calls": values.get("mcp_calls", []),
             "node_events": values.get("node_events", []),
             "total_tokens": int(values.get("total_tokens", 0)),
             "estimated_cost_usd": float(values.get("estimated_cost_usd", 0.0)),
+            "fallback_used": bool(values.get("fallback_used", False)),
             "latency_ms": latency_ms,
         }
         if trace_id:

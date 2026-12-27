@@ -339,6 +339,14 @@
                   <span class="meta-label">Active Reviewer Role</span>
                   <span class="meta-value mono" id="hitl-active-role">auditor</span>
                 </div>
+                <div class="hitl-meta-item">
+                  <span class="meta-label">Frozen Checkpoint ID</span>
+                  <span class="meta-value mono" id="hitl-checkpoint-id">—</span>
+                </div>
+                <div class="hitl-meta-item">
+                  <span class="meta-label">Payload SHA-256</span>
+                  <span class="meta-value mono" id="hitl-payload-sha">—</span>
+                </div>
               </div>
 
               <div class="hitl-summary-box" id="hitl-summary"></div>
@@ -627,6 +635,10 @@
               <p class="card-hint" id="eval-run-meta">No evaluation run loaded yet. Click Run to benchmark retrieval ablation, grounding, latency, and prompt-injection resilience.</p>
             </div>
             <div class="eval-toolbar-actions">
+              <label for="eval-provider-select" class="sr-only">Evaluation Provider and Model</label>
+              <select id="eval-provider-select" class="select-input select-sm mono" title="Select evaluation provider and model">
+                <option value="fake::fake-grc-v1">Deterministic CI (fake)</option>
+              </select>
               <button type="button" class="btn btn-secondary" id="btn-refresh-eval">Load Latest</button>
               <button type="button" class="btn btn-primary" id="btn-run-eval">
                 <svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -669,6 +681,35 @@
             <span class="kpi-label">Avg Tokens &amp; Est. Cost</span>
             <span class="kpi-value mono" id="kpi-cost">—</span>
             <span class="kpi-sub" id="kpi-cost-sub">Per-case tokens · total USD</span>
+          </div>
+        </section>
+
+        <!-- Critic Verifier Pass-1 Catch vs max_steps Telemetry -->
+        <section class="card" aria-label="Critic Verifier and Self-Correction Telemetry">
+          <div class="card-header">
+            <div class="card-title-row">
+              <h2 class="card-title">Critic Verifier &amp; Self-Correction Telemetry</h2>
+              <span class="pill pill-violet mono" id="eval-provider-badge">fake · fake-grc-v1</span>
+            </div>
+            <span class="pill pill-grey mono" id="eval-fault-probe-badge">Fault Probe: —</span>
+          </div>
+          <div class="trace-kpi-strip">
+            <div class="mini-kpi">
+              <span class="mini-kpi-label">Pass-1 Clean Grounding</span>
+              <span class="mini-kpi-value mono" id="kpi-pass1-clean">—</span>
+            </div>
+            <div class="mini-kpi">
+              <span class="mini-kpi-label">Critic Pass-1 Catches (Retries)</span>
+              <span class="mini-kpi-value mono" id="kpi-critic-retries">—</span>
+            </div>
+            <div class="mini-kpi">
+              <span class="mini-kpi-label">Recovered on Pass 2</span>
+              <span class="mini-kpi-value mono" id="kpi-critic-recovered">—</span>
+            </div>
+            <div class="mini-kpi">
+              <span class="mini-kpi-label">max_steps Halts (Fail-Closed)</span>
+              <span class="mini-kpi-value mono" id="kpi-maxsteps-halts">—</span>
+            </div>
           </div>
         </section>
 
@@ -747,13 +788,14 @@
                   <th>Actual</th>
                   <th>Grounded</th>
                   <th>Citations / Recall</th>
+                  <th>Retries</th>
                   <th>Latency</th>
                   <th>Status</th>
                 </tr>
               </thead>
               <tbody id="eval-cases-tbody">
                 <tr>
-                  <td colspan="9" class="table-empty">No golden evaluation cases loaded yet.</td>
+                  <td colspan="10" class="table-empty">No golden evaluation cases loaded yet.</td>
                 </tr>
               </tbody>
             </table>
@@ -809,6 +851,38 @@
                 <div class="empty-compact">Select a trace to inspect its span waterfall, prompt versions, token counts, and span metadata.</div>
               </div>
             </div>
+          </div>
+        </section>
+
+        <!-- Immutable Audit Decisions Ledger (Pinned Checkpoint ID & Payload SHA-256) -->
+        <section class="card" aria-label="Immutable Audit Decisions Ledger">
+          <div class="card-header">
+            <div class="card-title-row">
+              <h2 class="card-title">Immutable Audit Decisions Ledger</h2>
+              <span class="pill pill-green mono" id="ledger-count-pill">0 decisions</span>
+            </div>
+            <button type="button" class="btn btn-secondary btn-xs" id="btn-refresh-decisions">Refresh Ledger</button>
+          </div>
+          <p class="card-hint">Every human sign-off pins the frozen LangGraph <code>checkpoint_id</code> and canonical <code>payload_sha256</code> onto <code>audit_decisions</code> so state drift stays visible in disputes.</p>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Decision ID</th>
+                  <th>Control</th>
+                  <th>Posture</th>
+                  <th>Approved</th>
+                  <th>Reviewer</th>
+                  <th>Pinned Checkpoint ID</th>
+                  <th>Payload SHA-256</th>
+                </tr>
+              </thead>
+              <tbody id="audit-decisions-tbody">
+                <tr>
+                  <td colspan="7" class="table-empty">No human-approved audit decisions recorded yet.</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         </section>
 

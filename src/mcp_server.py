@@ -21,6 +21,7 @@ ERR_METHOD_NOT_FOUND = -32601
 ERR_INVALID_PARAMS = -32602
 ERR_PERMISSION_DENIED = -32003
 ERR_HUMAN_APPROVAL_REQUIRED = -32004
+ERR_CHECKPOINT_REPLAY = -32005
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
@@ -71,6 +72,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "thread_id": {"type": "string"},
+                "checkpoint_id": {
+                    "type": "string",
+                    "description": (
+                        "Frozen LangGraph SqliteSaver checkpoint_id approved by the human auditor."
+                    ),
+                },
+                "payload_sha256": {
+                    "type": "string",
+                    "description": (
+                        "Canonical SHA-256 digest of the frozen interrupt payload at sign-off."
+                    ),
+                },
                 "control_code": {"type": "string"},
                 "posture": {"type": "string"},
                 "approved": {"type": "boolean"},
@@ -199,6 +212,23 @@ class MCPServer:
                 f"Missing required arguments for '{tool_name}': {', '.join(missing)}",
             )
 
+        # Enforce single-use finality: refuse replaying an already-finalized checkpoint.
+        if tool_name == "record_audit_decision":
+            cp_id = str(args.get("checkpoint_id", "")).strip()
+            tid = str(args.get("thread_id", "")).strip()
+            existing = self.db.get_audit_decision_by_checkpoint(tid, cp_id) if cp_id else None
+            if existing is not None:
+                return self._error(
+                    req_id,
+                    ERR_CHECKPOINT_REPLAY,
+                    "CHECKPOINT_ALREADY_FINALIZED",
+                    (
+                        f"Checkpoint '{cp_id}' on thread '{tid}' was already finalized as "
+                        f"decision '{existing['id']}'. Replay refused; open a new checkpoint "
+                        "to record a superseding decision."
+                    ),
+                )
+
         structured = self._execute_tool(tool_name, args)
         return {
             "jsonrpc": "2.0",
@@ -225,6 +255,8 @@ class MCPServer:
         if tool_name == "record_audit_decision":
             record = self.db.insert_audit_decision(
                 thread_id=str(args["thread_id"]),
+                checkpoint_id=str(args.get("checkpoint_id", "")),
+                payload_sha256=str(args.get("payload_sha256", "")),
                 control_code=str(args["control_code"]),
                 posture=str(args["posture"]),
                 approved=bool(args["approved"]),

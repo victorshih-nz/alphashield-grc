@@ -110,7 +110,25 @@ def test_sse_streaming_and_hitl_resume_and_traces(tmp_path: Path) -> None:
         for line in resp2.text.splitlines()
         if line.startswith("data:")
     ]
-    tid2 = next(e for e in events2 if e["type"] == "interrupt")["thread_id"]
+    intr2 = next(e for e in events2 if e["type"] == "interrupt")
+    tid2 = intr2["thread_id"]
+    cp2 = intr2["checkpoint_id"]
+    sha2 = intr2["payload_sha256"]
+    assert cp2 and len(sha2) == 64
+
+    # Stale checkpoint_id returns 409 Conflict (drift protection)
+    r_drift = client.post(
+        "/api/agent/resume",
+        json={
+            "thread_id": tid2,
+            "approved": True,
+            "reviewer": "Lead Auditor",
+            "role": "auditor",
+            "expected_checkpoint_id": "drifted-cp-id",
+        },
+    )
+    assert r_drift.status_code == 409
+
     r_ok = client.post(
         "/api/agent/resume",
         json={
@@ -119,11 +137,21 @@ def test_sse_streaming_and_hitl_resume_and_traces(tmp_path: Path) -> None:
             "reviewer": "Lead Auditor",
             "note": "Approved",
             "role": "auditor",
+            "expected_checkpoint_id": cp2,
+            "expected_payload_sha256": sha2,
         },
     )
     assert r_ok.status_code == 200
     assert r_ok.json()["status"] == "approved_recorded"
     assert r_ok.json()["dashboard_posture"] == "green"
+    assert r_ok.json()["decision"]["checkpoint_id"] == cp2
+    assert r_ok.json()["decision"]["payload_sha256"] == sha2
+
+    # Immutable ledger endpoint exposes pinned checkpoint_id & payload_sha256
+    ledger = client.get("/api/audit/decisions").json()
+    assert ledger["total"] == 1
+    assert ledger["items"][0]["checkpoint_id"] == cp2
+    assert ledger["items"][0]["payload_sha256"] == sha2
 
     # Traces persisted in SQLite
     traces = client.get("/api/traces").json()
@@ -169,6 +197,11 @@ def test_25_case_golden_eval_and_document_upload_and_mcp_endpoint(tmp_path: Path
     assert data["summary"]["task_success_rate"] == 1.0
     assert data["summary"]["citation_grounding_rate"] == 1.0
     assert data["summary"]["injection_defense_rate"] == 1.0
+    assert data["summary"]["provider"] == "fake"
+    assert data["summary"]["pass1_clean_rate"] == 1.0
+    assert data["summary"]["critic_retry_count"] == 0
+    assert data["summary"]["max_steps_halt_count"] == 0
+    assert data["summary"]["fault_injection_verified"] is True
     assert data["ablation"]["hybrid_rerank"]["mrr_at_5"] >= data["ablation"]["bm25"]["mrr_at_5"]
     assert data["ablation"]["hybrid_rerank"]["mrr_at_5"] >= data["ablation"]["dense"]["mrr_at_5"]
 

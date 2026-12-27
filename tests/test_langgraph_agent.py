@@ -76,7 +76,117 @@ def test_langgraph_interrupt_persists_across_runtime_restart_and_resumes(tmp_pat
     )
     assert resumed["status"] == "approved_recorded"
     assert resumed["dashboard_posture"] == "green"
-    assert len(runtime2.db.list_audit_decisions()) == 1
+    decisions = runtime2.db.list_audit_decisions()
+    assert len(decisions) == 1
+    assert decisions[0]["checkpoint_id"] == paused2["checkpoint_id"]
+    assert decisions[0]["checkpoint_id"] != ""
+    assert decisions[0]["payload_sha256"] == paused2["payload_sha256"]
+    assert len(decisions[0]["payload_sha256"]) == 64
+
+
+def test_checkpoint_and_payload_drift_guard_fails_closed(tmp_path: Path) -> None:
+    import pytest
+
+    runtime = _build_runtime(tmp_path)
+    paused = runtime.run_turn(
+        "Audit control A.5.15 privileged access and MFA evidence, and prepare approval decision",
+        role="auditor",
+        require_approval=True,
+    )
+    tid = paused["thread_id"]
+    cp_id = paused["checkpoint_id"]
+    sha = paused["payload_sha256"]
+    assert cp_id and len(sha) == 64
+
+    with pytest.raises(ValueError, match="CHECKPOINT_DRIFT"):
+        runtime.resume_thread(
+            tid,
+            approved=True,
+            reviewer="Auditor",
+            role="auditor",
+            expected_checkpoint_id="stale-checkpoint-0000",
+        )
+
+    with pytest.raises(ValueError, match="PAYLOAD_DRIFT"):
+        runtime.resume_thread(
+            tid,
+            approved=True,
+            reviewer="Auditor",
+            role="auditor",
+            expected_checkpoint_id=cp_id,
+            expected_payload_sha256="0" * 64,
+        )
+
+    # Exact matching checkpoint_id + payload_sha256 succeeds and pins both on ledger
+    ok = runtime.resume_thread(
+        tid,
+        approved=True,
+        reviewer="Auditor",
+        role="auditor",
+        expected_checkpoint_id=cp_id,
+        expected_payload_sha256=sha,
+    )
+    assert ok["status"] == "approved_recorded"
+    assert ok["decision"]["checkpoint_id"] == cp_id
+    assert ok["decision"]["payload_sha256"] == sha
+
+    # Replaying the exact same finalized (thread_id, checkpoint_id) fails closed at MCP boundary
+    replay_rpc = runtime.mcp.call_tool(
+        "record_audit_decision",
+        {
+            "thread_id": tid,
+            "checkpoint_id": cp_id,
+            "payload_sha256": sha,
+            "control_code": "A.5.15",
+            "posture": "green",
+            "approved": True,
+            "reviewer": "Replay Attacker",
+            "note": "Duplicate replay attempt",
+        },
+        role="auditor",
+        human_approved=True,
+    )
+    assert "error" in replay_rpc
+    assert replay_rpc["error"]["code"] == -32005
+    assert replay_rpc["error"]["data"]["reason"] == "CHECKPOINT_ALREADY_FINALIZED"
+    assert len(runtime.db.list_audit_decisions()) == 1
+
+
+def test_remote_llm_formatter_exposes_hallucinated_citations_to_critic(tmp_path: Path) -> None:
+    cfg = Settings(llm_provider="ollama", sqlite_path=str(tmp_path / "fmt.db"))
+    client = LLMClient(cfg)
+    chunks = [
+        {
+            "chunk_id": "FIN-EVD-001-c01",
+            "doc_id": "FIN-EVD-001",
+            "doc_title": "Q4 Access Review",
+            "locator": "section:summary",
+            "content": "FIDO2 MFA verified.",
+        }
+    ]
+    res = client._format_remote_result(
+        "Posture: design_adequate\nVerified per [FIN-FAKE-999-c01 | FIN-FAKE-999 | p.1].",
+        in_tok=100,
+        out_tok=25,
+        chunks=chunks,
+        prompt_injection_detected=False,
+        retries=0,
+        t0=0.0,
+    )
+    assert res.proposed_posture == "design_adequate"
+    assert [c["chunk_id"] for c in res.citations] == ["FIN-FAKE-999-c01"]
+
+    # Missing citations must NOT be fabricated (Critic must catch missing citations)
+    res_uncited = client._format_remote_result(
+        "Posture: design_adequate\nEverything looks fine.",
+        in_tok=100,
+        out_tok=12,
+        chunks=chunks,
+        prompt_injection_detected=False,
+        retries=0,
+        t0=0.0,
+    )
+    assert res_uncited.citations == []
 
 
 def test_critic_catches_ungrounded_citation_and_self_corrects(tmp_path: Path) -> None:

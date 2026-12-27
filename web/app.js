@@ -484,13 +484,28 @@ async function refreshHealth() {
     const docs = data.documents ?? data.doc_count ?? data.documents_count ?? counts.documents ?? 0;
     const chunks = data.chunks ?? data.chunk_count ?? data.chunks_count ?? counts.chunks ?? 0;
     const traces = data.traces ?? data.trace_count ?? data.traces_count ?? counts.traces ?? 0;
+    const embedModel = data.embedding_model || "hash-embed-64-v1";
+    const embedDim = data.embedding_dim ? ` (${data.embedding_dim}d)` : "";
 
     state.health = { status: "ok", model, docs, chunks, traces };
     dot.className = "status-dot is-ok";
     $("health-model").textContent = String(model);
+    const embedEl = $("health-embed");
+    if (embedEl) embedEl.textContent = `${embedModel}${embedDim}`;
     $("health-docs").textContent = formatNum(docs);
     $("health-chunks").textContent = formatNum(chunks);
     $("health-traces").textContent = formatNum(traces);
+
+    const ragEmbedSel = $("rag-embed-select");
+    if (ragEmbedSel && data.embedding_provider) {
+      const targetVal =
+        data.embedding_provider === "ollama"
+          ? `ollama::${String(embedModel).replace(/^ollama:/, "")}`
+          : "hash::hash-embed-64-v1";
+      if ([...ragEmbedSel.options].some((o) => o.value === targetVal)) {
+        ragEmbedSel.value = targetVal;
+      }
+    }
   } catch {
     state.health.status = "error";
     dot.className = "status-dot is-error";
@@ -1717,8 +1732,9 @@ async function submitDocumentUpload(event) {
   const btn = $("btn-upload-doc");
   const title = $("upload-title").value.trim();
   const docType = $("upload-doc-type").value;
-  const chunkSize = Number($("upload-chunk-size").value) || 500;
+  const chunkSize = Number($("upload-chunk-size").value) || 450;
   const chunkOverlap = Number($("upload-chunk-overlap").value) || 80;
+  const chunkStrategy = ($("upload-chunk-strategy") && $("upload-chunk-strategy").value) || "sentence";
 
   const formData = new FormData();
 
@@ -1747,6 +1763,7 @@ async function submitDocumentUpload(event) {
   formData.append("doc_type", docType);
   formData.append("chunk_size", String(chunkSize));
   formData.append("chunk_overlap", String(chunkOverlap));
+  formData.append("chunk_strategy", chunkStrategy);
 
   btn.disabled = true;
   btn.textContent = "Ingesting & Indexing…";
@@ -1808,6 +1825,33 @@ async function loadLatestEval() {
   }
 }
 
+async function reindexVaultEmbeddings() {
+  const sel = $("rag-embed-select");
+  const btn = $("btn-rag-reindex");
+  if (!sel || !btn) return;
+  const [embedding_provider, ollama_embed_model] = (sel.value || "hash::hash-embed-64-v1").split("::");
+  btn.disabled = true;
+  btn.textContent = "Re-indexing…";
+  try {
+    const res = await apiFetch("/api/rag/reindex", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ embedding_provider, ollama_embed_model }),
+    });
+    const note = res.fallback_used ? " (Ollama unreachable — fell back to Hash 64d)" : "";
+    showToast(
+      `Re-indexed ${res.reindexed_chunks} chunks with ${res.embedding_model} (${res.embedding_dim}d) in ${formatMs(res.latency_ms)}${note}.`,
+      res.fallback_used ? "warn" : "success"
+    );
+    refreshHealth();
+  } catch (err) {
+    showToast(`Re-index failed: ${err.message}`, "error");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Re-index";
+  }
+}
+
 async function loadOllamaModels() {
   const sel = $("eval-provider-select");
   if (!sel) return;
@@ -1835,8 +1879,11 @@ async function runGoldenEval() {
   state.evalData.running = true;
   const btn = $("btn-run-eval");
   const sel = $("eval-provider-select");
+  const embSel = $("eval-embed-select");
   const rawVal = (sel && sel.value) || "fake::fake-grc-v1";
   const [provider, model] = rawVal.split("::");
+  const rawEmb = (embSel && embSel.value) || "hash::hash-embed-64-v1";
+  const [embedding_provider, ollama_embed_model] = rawEmb.split("::");
   btn.disabled = true;
   btn.textContent = provider === "ollama" ? `Running Ollama (${model})…` : "Running 25-Case Benchmark…";
 
@@ -1844,7 +1891,7 @@ async function runGoldenEval() {
     const data = await apiFetch("/api/eval/run", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider, model }),
+      body: JSON.stringify({ provider, model, embedding_provider, ollama_embed_model }),
     });
     const run = data && (data.run || data);
     state.evalData.latestRun = run;
@@ -1903,6 +1950,23 @@ function renderEvalDashboard(run) {
   const provLabel = `${summary.provider || "fake"} · ${summary.model || "fake-grc-v1"}`;
   const provBadge = $("eval-provider-badge");
   if (provBadge) provBadge.textContent = provLabel;
+  const embBadge = $("eval-embed-badge");
+  if (embBadge) {
+    const embName = summary.embedding_model || "hash-embed-64-v1";
+    const embDim = summary.embedding_dim ? ` (${summary.embedding_dim}d)` : "";
+    embBadge.textContent = `${embName}${embDim}`;
+  }
+  const schemaBadge = $("eval-schema-badge");
+  if (schemaBadge) {
+    if (summary.structured_output_rate !== undefined) {
+      const validCnt = summary.structured_output_valid_count ?? 0;
+      schemaBadge.textContent = `JSON Schema: ${formatPct(summary.structured_output_rate)} (${validCnt}/${totalCases})`;
+      schemaBadge.className = summary.structured_output_rate >= 1 ? "pill pill-green mono" : "pill pill-amber mono";
+    } else {
+      schemaBadge.textContent = "JSON Schema: legacy";
+      schemaBadge.className = "pill pill-grey mono";
+    }
+  }
   const probeBadge = $("eval-fault-probe-badge");
   if (probeBadge) {
     if (summary.fault_injection_verified === true) {
@@ -2662,6 +2726,8 @@ function bindEvents() {
 
   $("rag-search-form").addEventListener("submit", runRagSearch);
   $("btn-refresh-docs").addEventListener("click", loadDocuments);
+  const btnReindex = $("btn-rag-reindex");
+  if (btnReindex) btnReindex.addEventListener("click", reindexVaultEmbeddings);
 
   $("vault-doc-list").addEventListener("click", (e) => {
     const btn = e.target.closest(".doc-item[data-doc-id]");

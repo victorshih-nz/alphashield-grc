@@ -188,6 +188,43 @@ def test_remote_llm_formatter_exposes_hallucinated_citations_to_critic(tmp_path:
     )
     assert res_uncited.citations == []
 
+    # Structured Outputs JSON Schema parses cleanly AND preserves hallucinated IDs for Critic
+    json_ok = (
+        '{"posture": "design_adequate", '
+        '"answer": "FIDO2 MFA verified with zero exceptions.", '
+        '"citations": [{"chunk_id": "FIN-EVD-001-c01", "locator": "section:summary"}]}'
+    )
+    res_json = client._format_remote_result(
+        json_ok,
+        in_tok=120,
+        out_tok=40,
+        chunks=chunks,
+        prompt_injection_detected=False,
+        retries=0,
+        t0=0.0,
+    )
+    assert res_json.structured_output_valid is True
+    assert res_json.proposed_posture == "design_adequate"
+    assert [c["chunk_id"] for c in res_json.citations] == ["FIN-EVD-001-c01"]
+
+    json_hallucinated = (
+        '{"posture": "design_adequate", '
+        '"answer": "Claimed compliant.", '
+        '"citations": [{"chunk_id": "FAKE-888-c01", "locator": "p.9"}]}'
+    )
+    res_bad = client._format_remote_result(
+        json_hallucinated,
+        in_tok=120,
+        out_tok=30,
+        chunks=chunks,
+        prompt_injection_detected=False,
+        retries=0,
+        t0=0.0,
+    )
+    assert res_bad.structured_output_valid is True
+    assert [c["chunk_id"] for c in res_bad.citations] == ["FAKE-888-c01"]
+    assert res_bad.citations[0]["doc_id"] == "UNGROUNDED"
+
 
 def test_critic_catches_ungrounded_citation_and_self_corrects(tmp_path: Path) -> None:
     runtime = _build_runtime(tmp_path)

@@ -112,6 +112,10 @@
           <span class="telemetry-key">LLM</span>
           <span class="telemetry-val mono" id="health-model">connecting…</span>
         </div>
+        <div class="telemetry-model">
+          <span class="telemetry-key">Embed</span>
+          <span class="telemetry-val mono" id="health-embed">hash-embed-64-v1</span>
+        </div>
 
         <div class="telemetry-grid">
           <div class="telemetry-stat">
@@ -540,7 +544,15 @@
                 <h2 class="card-title">Knowledge Vault Documents</h2>
                 <span class="pill pill-grey mono" id="vault-doc-count">0 docs</span>
               </div>
-              <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-docs">Refresh</button>
+              <div class="eval-toolbar-actions">
+                <label for="rag-embed-select" class="sr-only">Embedding model</label>
+                <select id="rag-embed-select" class="select-input select-sm mono" title="Switch vector embedding engine">
+                  <option value="hash::hash-embed-64-v1">Hash 64d (Offline)</option>
+                  <option value="ollama::nomic-embed-text">Ollama nomic-embed-text (768d)</option>
+                </select>
+                <button type="button" class="btn btn-secondary btn-xs" id="btn-rag-reindex">Re-index</button>
+                <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-docs">Refresh</button>
+              </div>
             </div>
 
             <div class="vault-split">
@@ -608,13 +620,22 @@
 
               <div class="form-grid-2">
                 <div class="field-group">
-                  <label class="field-label" for="upload-chunk-size">Chunk Size (chars/tokens)</label>
-                  <input type="number" id="upload-chunk-size" class="input-text mono" value="500" min="100" max="4000" step="50">
+                  <label class="field-label" for="upload-chunk-size">Chunk Size (chars)</label>
+                  <input type="number" id="upload-chunk-size" class="input-text mono" value="450" min="120" max="2000" step="50">
                 </div>
                 <div class="field-group">
-                  <label class="field-label" for="upload-chunk-overlap">Chunk Overlap</label>
-                  <input type="number" id="upload-chunk-overlap" class="input-text mono" value="80" min="0" max="1000" step="10">
+                  <label class="field-label" for="upload-chunk-overlap">Sentence Overlap Budget</label>
+                  <input type="number" id="upload-chunk-overlap" class="input-text mono" value="80" min="0" max="400" step="10">
                 </div>
+              </div>
+
+              <div class="field-group">
+                <label class="field-label" for="upload-chunk-strategy">Chunking Strategy (NLP Dynamic)</label>
+                <select id="upload-chunk-strategy" class="select-input">
+                  <option value="sentence" selected>sentence (NLP Sentence Boundary + Atomic Tables + Sentence Overlap)</option>
+                  <option value="semantic">semantic (Embedding Cosine-Drop Dynamic Breakpoints)</option>
+                  <option value="fixed">fixed (Legacy Character Window Baseline)</option>
+                </select>
               </div>
 
               <button type="submit" class="btn btn-primary btn-full" id="btn-upload-doc">Ingest &amp; Re-Index Vault</button>
@@ -636,8 +657,13 @@
             </div>
             <div class="eval-toolbar-actions">
               <label for="eval-provider-select" class="sr-only">Evaluation Provider and Model</label>
-              <select id="eval-provider-select" class="select-input select-sm mono" title="Select evaluation provider and model">
+              <select id="eval-provider-select" class="select-input select-sm mono" title="Select evaluation LLM provider and model">
                 <option value="fake::fake-grc-v1">Deterministic CI (fake)</option>
+              </select>
+              <label for="eval-embed-select" class="sr-only">Evaluation Embedding Engine</label>
+              <select id="eval-embed-select" class="select-input select-sm mono" title="Select embedding engine for eval">
+                <option value="hash::hash-embed-64-v1">Embed: Hash 64d</option>
+                <option value="ollama::nomic-embed-text">Embed: nomic-embed-text 768d</option>
               </select>
               <button type="button" class="btn btn-secondary" id="btn-refresh-eval">Load Latest</button>
               <button type="button" class="btn btn-primary" id="btn-run-eval">
@@ -690,6 +716,8 @@
             <div class="card-title-row">
               <h2 class="card-title">Critic Verifier &amp; Self-Correction Telemetry</h2>
               <span class="pill pill-violet mono" id="eval-provider-badge">fake · fake-grc-v1</span>
+              <span class="pill pill-blue mono" id="eval-embed-badge">hash-embed-64-v1 (64d)</span>
+              <span class="pill pill-green mono" id="eval-schema-badge">JSON Schema: —</span>
             </div>
             <span class="pill pill-grey mono" id="eval-fault-probe-badge">Fault Probe: —</span>
           </div>

@@ -9,7 +9,13 @@ import pytest
 from pypdf import PdfWriter
 
 from src.db import Database
-from src.rag import RAGEngine, chunk_sections, parse_document_bytes, validate_safe_filename
+from src.rag import (
+    RAGEngine,
+    chunk_sections,
+    parse_document_bytes,
+    split_sentences,
+    validate_safe_filename,
+)
 from src.seed_data import seed_database
 
 
@@ -94,3 +100,61 @@ def test_pdf_ingestion_and_4_mode_hybrid_rerank_search(tmp_path: Path) -> None:
     assert "rank_after_rerank" in top_hit
     assert "rank_delta" in top_hit
     assert top_hit["rank_after_rerank"] == 1
+
+
+def test_nlp_dynamic_chunker_protects_abbreviations_cjk_and_markdown_tables() -> None:
+    # 1. Clause IDs, abbreviations, and CJK punctuation split accurately.
+    text = (
+        "Control A.5.15 requires Aotearoa FinPay Ltd. to enforce FIDO2 MFA under s. 22. "
+        "MRR@5 reached 97.7% in Q4-2026! "
+        "此外，稅務紀錄必須保存七年。不可隨意刪除！"
+    )
+    sents = split_sentences(text)
+    assert len(sents) == 4
+    assert "A.5.15" in sents[0] and "FinPay Ltd." in sents[0] and "s. 22." in sents[0]
+    assert "97.7%" in sents[1]
+    assert sents[2] == "此外，稅務紀錄必須保存七年。"
+    assert sents[3] == "不可隨意刪除！"
+
+    # 2. Markdown tables remain atomic (never sliced mid-row) across sentence chunking.
+    md = (
+        "# Controls Summary\n"
+        "First intro sentence about access controls under A.5.15. "
+        "Second intro sentence about privileged recertification.\n\n"
+        "| Control | Requirement | Window |\n"
+        "| --- | --- | --- |\n"
+        "| A.5.15 | Quarterly privileged access review | 90 days |\n"
+        "| A.8.13 | PostgreSQL backup restore drill | 90 days |\n"
+        "| NZ-TAX-01 | IRD immutable ledger retention | 7 years |\n\n"
+        "Closing audit note confirming zero exceptions in Q4-2026."
+    )
+    _, sections = parse_document_bytes("table.md", md.encode("utf-8"))
+    chunks = chunk_sections(
+        "DOC-TBL", sections, chunk_size=260, chunk_overlap=90, strategy="sentence"
+    )
+    table_chunks = [c for c in chunks if "| A.5.15 |" in c["content"]]
+    assert len(table_chunks) == 1
+    assert "| A.8.13 |" in table_chunks[0]["content"]
+    assert "| NZ-TAX-01 |" in table_chunks[0]["content"]
+
+
+def test_semantic_dynamic_chunker_splits_on_topic_shift() -> None:
+    md = (
+        "# Combined Notes\n"
+        "Hardware FIDO2 passkey MFA is mandatory for every privileged administrator console. "
+        "Quarterly privileged access recertification verified all 18 admin identities cleanly. "
+        "New Zealand IRD Tax Administration Act s 22 mandates immutable 7-year GST retention. "
+        "Quarterly GST sales tax reconciliation balanced with zero variance before myIR filing."
+    )
+    _, sections = parse_document_bytes("mixed.md", md.encode("utf-8"))
+    chunks = chunk_sections(
+        "DOC-SEM",
+        sections,
+        chunk_size=600,
+        chunk_overlap=0,
+        strategy="semantic",
+        semantic_threshold=0.5,
+    )
+    assert len(chunks) >= 2
+    assert "FIDO2" in chunks[0]["content"]
+    assert any("GST" in c["content"] or "IRD" in c["content"] for c in chunks[1:])

@@ -282,6 +282,18 @@ class Database:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    def update_chunk_embeddings(self, updates: list[tuple[str, list[float]]]) -> int:
+        """Atomically update embedding vectors for existing chunks (e.g., model switch)."""
+        if not updates:
+            return 0
+        with self._lock:
+            self._conn.executemany(
+                "UPDATE chunks SET embedding_json = ? WHERE id = ?",
+                [(json.dumps(vec), cid) for cid, vec in updates],
+            )
+            self._conn.commit()
+        return len(updates)
+
     def get_chunks_by_doc(self, doc_id: str) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(

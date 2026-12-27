@@ -431,6 +431,7 @@ def run_golden_eval(
                 "critic_caught_pass1": retry_count > 0,
                 "hit_max_steps": final_status == "verification_failed",
                 "fallback_used": bool(out.get("fallback_used", False)),
+                "structured_output_valid": bool(out.get("structured_output_valid", False)),
                 "passed": passed,
                 "latency_ms": lat,
                 "total_tokens": tok,
@@ -464,9 +465,17 @@ def run_golden_eval(
         1 for r in results if r["critic_caught_pass1"] and r["critic_passed"]
     )
     max_steps_halt_count = sum(1 for r in results if r["hit_max_steps"])
+    structured_valid_count = sum(1 for r in results if r["structured_output_valid"])
     summary = {
         "provider": agent_runtime.settings.llm_provider,
         "model": agent_runtime.settings.effective_model,
+        "embedding_provider": rag_engine.embedding_provider,
+        "embedding_model": rag_engine.active_embedding_model,
+        "embedding_dim": rag_engine.embedding_dim,
+        "chunk_strategy": rag_engine.default_chunk_strategy,
+        "structured_outputs_enabled": bool(agent_runtime.settings.use_structured_outputs),
+        "structured_output_valid_count": structured_valid_count,
+        "structured_output_rate": round(structured_valid_count / total, 4) if total else 0.0,
         "total_cases": total,
         "passed_cases": sum(1 for r in results if r["passed"]),
         "task_success_rate": round(sum(1 for r in results if r["passed"]) / total, 4),
@@ -562,12 +571,20 @@ def _cli_main() -> None:
 
     parser = argparse.ArgumentParser(description="Run AlphaShield GRC 25-case Golden Eval.")
     parser.add_argument("--provider", choices=["fake", "ollama"], default="fake")
-    parser.add_argument("--model", default=None, help="Model name (e.g. qwen3:8b-q4_K_M)")
+    parser.add_argument("--model", default=None, help="LLM model name (e.g. qwen3:8b-q4_K_M)")
+    parser.add_argument("--embedding-provider", choices=["hash", "ollama"], default="hash")
+    parser.add_argument("--embed-model", default="nomic-embed-text")
+    parser.add_argument(
+        "--chunk-strategy", choices=["fixed", "sentence", "semantic"], default="sentence"
+    )
     parser.add_argument("--sqlite-path", default="data/alphashield_mvp.db")
     args = parser.parse_args()
 
     overrides: dict[str, Any] = {
         "llm_provider": args.provider,
+        "embedding_provider": args.embedding_provider,
+        "ollama_embed_model": args.embed_model,
+        "chunk_strategy": args.chunk_strategy,
         "sqlite_path": args.sqlite_path,
     }
     if args.model:
@@ -578,8 +595,24 @@ def _cli_main() -> None:
 
     cfg = Settings(**overrides)
     db = Database(cfg.sqlite_path)
-    rag = RAGEngine(db)
+    rag = RAGEngine(
+        db,
+        embedding_provider=cfg.embedding_provider,
+        ollama_embed_model=cfg.ollama_embed_model,
+        ollama_base_url=cfg.ollama_base_url,
+        default_chunk_strategy=cfg.chunk_strategy,
+    )
     seed_database(db, rag)
+    if cfg.embedding_provider == "ollama":
+        reindex = rag.reindex_embeddings(
+            embedding_provider="ollama", ollama_embed_model=cfg.ollama_embed_model
+        )
+        print("Reindexed embeddings:", json.dumps(reindex))
+    else:
+        # Ensure stored chunks match hash-64 dim if DB was previously reindexed to Ollama 768-dim.
+        existing = db.get_all_chunks()
+        if existing and len(json.loads(existing[0]["embedding_json"])) != 64:
+            rag.reindex_embeddings(embedding_provider="hash")
     runtime = AuditAgentRuntime(
         settings=cfg,
         db=db,

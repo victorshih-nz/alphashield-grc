@@ -102,6 +102,7 @@ class AuditState(TypedDict):
     total_tokens: int
     estimated_cost_usd: float
     fallback_used: bool
+    structured_output_valid: bool
     force_ungrounded_test: bool
 
 
@@ -336,6 +337,7 @@ class AuditAgentRuntime:
                 "injection_matches": built.injection_matches,
                 "saved_tokens": built.saved_tokens,
                 "fallback_used": llm_res.fallback_used,
+                "structured_output_valid": llm_res.structured_output_valid,
             },
         )
         events = [
@@ -367,6 +369,7 @@ class AuditAgentRuntime:
                 state["estimated_cost_usd"] + llm_res.estimated_cost_usd, 6
             ),
             "fallback_used": bool(state.get("fallback_used") or llm_res.fallback_used),
+            "structured_output_valid": bool(llm_res.structured_output_valid),
             "step_count": state["step_count"] + 1,
             "node_events": events,
         }
@@ -636,6 +639,7 @@ class AuditAgentRuntime:
             "total_tokens": 0,
             "estimated_cost_usd": 0.0,
             "fallback_used": False,
+            "structured_output_valid": False,
             "force_ungrounded_test": force_ungrounded_test,
         }
         config = {"configurable": {"thread_id": tid}}
@@ -773,6 +777,7 @@ class AuditAgentRuntime:
             "total_tokens": int(values.get("total_tokens", 0)),
             "estimated_cost_usd": float(values.get("estimated_cost_usd", 0.0)),
             "fallback_used": bool(values.get("fallback_used", False)),
+            "structured_output_valid": bool(values.get("structured_output_valid", False)),
             "latency_ms": latency_ms,
         }
         if trace_id:

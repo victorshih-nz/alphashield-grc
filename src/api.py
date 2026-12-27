@@ -141,6 +141,13 @@ class AgentResumeRequest(BaseModel):
 class EvalRunRequest(BaseModel):
     provider: str | None = Field(default=None, max_length=32)
     model: str | None = Field(default=None, max_length=128)
+    embedding_provider: str | None = Field(default=None, max_length=32)
+    ollama_embed_model: str | None = Field(default=None, max_length=128)
+
+
+class RagReindexRequest(BaseModel):
+    embedding_provider: str = Field(default="ollama", max_length=32)
+    ollama_embed_model: str = Field(default="nomic-embed-text", max_length=128)
 
 
 class RagSearchRequest(BaseModel):
@@ -167,9 +174,27 @@ def create_app(
 ) -> FastAPI:
     cfg = settings or Settings()
     db = Database(cfg.sqlite_path)
-    rag = RAGEngine(db)
+    rag = RAGEngine(
+        db,
+        embedding_provider=cfg.embedding_provider,
+        ollama_embed_model=cfg.ollama_embed_model,
+        ollama_base_url=cfg.ollama_base_url,
+        default_chunk_strategy=cfg.chunk_strategy,
+    )
     if auto_seed:
         seed_database(db, rag)
+    # Keep stored chunk dimensions aligned with configured embedding provider on startup.
+    existing_chunks = db.get_all_chunks()
+    if existing_chunks:
+        stored_dim = len(json.loads(existing_chunks[0]["embedding_json"]))
+        if cfg.embedding_provider == "ollama" and stored_dim == 64:
+            rag.reindex_embeddings(
+                embedding_provider="ollama", ollama_embed_model=cfg.ollama_embed_model
+            )
+        elif cfg.embedding_provider == "hash" and stored_dim != 64:
+            rag.reindex_embeddings(embedding_provider="hash")
+        else:
+            rag.embedding_dim = stored_dim
 
     llm = LLMClient(cfg)
     ctx_mgr = ContextManager()
@@ -239,6 +264,11 @@ def create_app(
             "status": "ok",
             "llm_provider": cfg.llm_provider,
             "model": cfg.effective_model,
+            "structured_outputs": cfg.use_structured_outputs,
+            "embedding_provider": rag.embedding_provider,
+            "embedding_model": rag.active_embedding_model,
+            "embedding_dim": rag.embedding_dim,
+            "chunk_strategy": rag.default_chunk_strategy,
             "sqlite_path": cfg.sqlite_path,
             "langgraph_checkpointer": "SqliteSaver",
             "redis_enabled": limiter.redis_enabled,
@@ -423,6 +453,7 @@ def create_app(
         ctype = (request.headers.get("content-type") or "").lower()
         chunk_size = 450
         chunk_overlap = 80
+        chunk_strategy = rag.default_chunk_strategy
         doc_type = "evidence"
         title = ""
         filename = "uploaded.md"
@@ -435,6 +466,7 @@ def create_app(
             doc_type = str(form.get("doc_type") or "evidence").strip() or "evidence"
             chunk_size = max(120, min(2000, int(form.get("chunk_size") or 450)))
             chunk_overlap = max(0, min(400, int(form.get("chunk_overlap") or 80)))
+            chunk_strategy = str(form.get("chunk_strategy") or rag.default_chunk_strategy).strip()
             upload = form.get("file")
             if upload is not None and hasattr(upload, "read"):
                 filename = str(getattr(upload, "filename", "") or "uploaded.md")
@@ -453,6 +485,7 @@ def create_app(
             doc_type = str(body.get("doc_type") or "evidence").strip() or "evidence"
             chunk_size = max(120, min(2000, int(body.get("chunk_size") or 450)))
             chunk_overlap = max(0, min(400, int(body.get("chunk_overlap") or 80)))
+            chunk_strategy = str(body.get("chunk_strategy") or rag.default_chunk_strategy).strip()
             text_content = str(body.get("content") or "")
             if not text_content.strip():
                 raise HTTPException(status_code=400, detail="'content' must not be empty.")
@@ -478,11 +511,24 @@ def create_app(
                 doc_type=doc_type,
                 chunk_size=chunk_size,
                 chunk_overlap=chunk_overlap,
+                chunk_strategy=chunk_strategy,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
         return {"document": doc, "chunks_created": doc["chunk_count"]}
+
+    @app.post("/api/rag/reindex")
+    async def rag_reindex(payload: RagReindexRequest) -> dict[str, Any]:
+        if payload.embedding_provider not in {"hash", "ollama"}:
+            raise HTTPException(
+                status_code=422, detail="embedding_provider must be 'hash' or 'ollama'."
+            )
+        return await asyncio.to_thread(
+            rag.reindex_embeddings,
+            embedding_provider=payload.embedding_provider,
+            ollama_embed_model=payload.ollama_embed_model,
+        )
 
     @app.post("/api/rag/search")
     def rag_search(payload: RagSearchRequest) -> dict[str, Any]:
@@ -524,6 +570,18 @@ def create_app(
     async def eval_run(payload: EvalRunRequest | None = None) -> dict[str, Any]:
         req_provider = (payload.provider or "").strip().lower() if payload else ""
         req_model = (payload.model or "").strip() if payload else ""
+        req_emb_provider = (payload.embedding_provider or "").strip().lower() if payload else ""
+        req_emb_model = (payload.ollama_embed_model or "").strip() if payload else ""
+
+        if req_emb_provider in {"hash", "ollama"} and (
+            req_emb_provider != rag.embedding_provider
+            or (req_emb_model and req_emb_model != rag.ollama_embed_model)
+        ):
+            await asyncio.to_thread(
+                rag.reindex_embeddings,
+                embedding_provider=req_emb_provider,
+                ollama_embed_model=req_emb_model or rag.ollama_embed_model,
+            )
 
         if not req_provider or (req_provider == cfg.llm_provider and not req_model):
             return await asyncio.to_thread(run_golden_eval, db, rag, runtime)

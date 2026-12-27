@@ -27,10 +27,17 @@ class Settings(BaseSettings):
     # LLM provider routing: deterministic fake by default; switchable to local Ollama or OpenAI API.
     llm_provider: Literal["fake", "ollama", "openai_compatible"] = "fake"
     llm_model: str = "fake-grc-v1"
-    ollama_model: str = "qwen3:8b"
+    ollama_model: str = "qwen3:8b-q4_K_M"
     ollama_base_url: str = "http://127.0.0.1:11434"
     openai_base_url: str | None = None
     openai_api_key: SecretStr | None = None
+    use_structured_outputs: bool = True
+
+    # Embedding & chunking strategy (deterministic hash by default for zero-dep CI;
+    # switchable to local Ollama nomic-embed-text & semantic dynamic chunking).
+    embedding_provider: Literal["hash", "ollama"] = "hash"
+    ollama_embed_model: str = "nomic-embed-text"
+    chunk_strategy: Literal["fixed", "sentence", "semantic"] = "sentence"
 
     # Local-first SQLite persistence (WAL-enabled); auto-creates parent directory.
     sqlite_path: str = "data/alphashield_mvp.db"
@@ -59,6 +66,13 @@ class Settings(BaseSettings):
         if self.llm_provider == "ollama" and self.llm_model == "fake-grc-v1":
             return self.ollama_model
         return self.llm_model
+
+    @property
+    def effective_embedding_model(self) -> str:
+        """Resolve active embedding model label."""
+        if self.embedding_provider == "ollama":
+            return f"ollama:{self.ollama_embed_model}"
+        return "hash-embed-64-v1"
 
     @property
     def checkpoint_sqlite_path(self) -> str:

@@ -13,8 +13,10 @@ import io
 import json
 import re
 import time
+from collections.abc import Callable
 from typing import Any
 
+import httpx
 import numpy as np
 from pypdf import PdfReader
 
@@ -23,6 +25,14 @@ from src.db import Database
 
 EMBEDDING_MODEL = "hash-embed-64-v1"
 EMBED_DIM = 64
+VALID_CHUNK_STRATEGIES = frozenset({"fixed", "sentence", "semantic"})
+
+_PROTECTED_ABBREV_RE = re.compile(
+    r"\b(?:Ltd|Inc|Pty|Corp|Co|Mr|Mrs|Ms|Dr|Prof|Jr|Sr|vs|etc|No|Art|Sec|Fig|Ref|s|e\.g|i\.e)\.",
+    re.I,
+)
+_DECIMAL_OR_CLAUSE_RE = re.compile(r"(\b[A-Za-z0-9]+)\.(?=[A-Za-z0-9])")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|(?<=[。！？；])\s*")
 
 _STOP_WORDS = frozenset(
     {
@@ -133,35 +143,214 @@ def parse_document_bytes(filename: str, content_bytes: bytes) -> tuple[str, list
     return sha256, [s for s in sections if s[1]]
 
 
+def _extract_atomic_blocks(text: str) -> list[tuple[str, str]]:
+    """Split section text into prose paragraphs and indivisible Markdown table blocks."""
+    blocks: list[tuple[str, str]] = []
+    prose_buf: list[str] = []
+    table_buf: list[str] = []
+
+    def _flush_prose() -> None:
+        if prose_buf:
+            joined = "\n".join(prose_buf).strip()
+            if joined:
+                blocks.append(("prose", joined))
+            prose_buf.clear()
+
+    def _flush_table() -> None:
+        if table_buf:
+            joined = "\n".join(table_buf).strip()
+            if joined:
+                blocks.append(("table", joined))
+            table_buf.clear()
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        is_table_line = stripped.startswith("|") and "|" in stripped[1:]
+        if is_table_line:
+            _flush_prose()
+            table_buf.append(line)
+        elif not stripped:
+            _flush_table()
+            _flush_prose()
+        else:
+            _flush_table()
+            prose_buf.append(line)
+    _flush_table()
+    _flush_prose()
+    return blocks
+
+
+def split_sentences(text: str) -> list[str]:
+    """Abbreviation-safe bilingual (EN + CJK) sentence splitter protecting GRC clause IDs."""
+    units: list[str] = []
+    sentinel = "\ue000"
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        # Keep Markdown headings and short bullet items as natural semantic units.
+        if line.startswith("#") or re.match(r"^(?:[-*•]|\d+\.)\s+", line):
+            units.append(line)
+            continue
+        protected = _PROTECTED_ABBREV_RE.sub(lambda m: m.group(0)[:-1] + sentinel, line)
+        protected = _DECIMAL_OR_CLAUSE_RE.sub(lambda m: m.group(1) + sentinel, protected)
+        for part in _SENTENCE_SPLIT_RE.split(protected):
+            restored = part.replace(sentinel, ".").strip()
+            if restored:
+                units.append(restored)
+    return units
+
+
+def _collect_sentence_overlap(units: list[str], overlap_budget: int) -> list[str]:
+    """Carry over the trailing 1-2 complete sentences within `overlap_budget` chars."""
+    if overlap_budget <= 0 or not units:
+        return []
+    carried: list[str] = []
+    total = 0
+    for unit in reversed(units):
+        # Never duplicate huge atomic tables across chunks.
+        if unit.lstrip().startswith("|"):
+            break
+        if carried and total + len(unit) + 1 > overlap_budget:
+            break
+        carried.append(unit)
+        total += len(unit) + 1
+        if len(carried) >= 2:
+            break
+    carried.reverse()
+    return carried
+
+
+def _split_sentence_dynamic(
+    text: str,
+    chunk_size: int,
+    overlap: int,
+    *,
+    semantic: bool = False,
+    semantic_threshold: float = 0.45,
+    embed_batch_fn: Callable[[list[str]], list[list[float]]] | None = None,
+) -> list[str]:
+    """NLP dynamic chunker: atomic tables, complete sentences, optional semantic breakpoints."""
+    blocks = _extract_atomic_blocks(text)
+    units: list[str] = []
+    for kind, content in blocks:
+        if kind == "table":
+            units.append(content)
+        else:
+            units.extend(split_sentences(content))
+    if not units:
+        return [text.strip()] if text.strip() else []
+
+    if len(text) <= chunk_size and not semantic:
+        return [text.strip()]
+
+    # Compute adjacent-unit cosine similarity for semantic breakpoint detection.
+    sims: list[float] = []
+    if semantic and len(units) >= 2:
+        fn = embed_batch_fn or (lambda xs: [embed_text(x) for x in xs])
+        vecs = [np.array(v, dtype=np.float32) for v in fn(units)]
+        for i in range(len(vecs) - 1):
+            a, b = vecs[i], vecs[i + 1]
+            na, nb = float(np.linalg.norm(a)), float(np.linalg.norm(b))
+            sim = float(np.dot(a, b) / (na * nb)) if (na > 0 and nb > 0) else 1.0
+            sims.append(sim)
+
+    min_semantic_chars = max(120, chunk_size // 3)
+    parts: list[str] = []
+    cur_units: list[str] = []
+    cur_len = 0
+
+    for idx, unit in enumerate(units):
+        unit_len = len(unit)
+        is_semantic_break = (
+            semantic
+            and idx > 0
+            and cur_units
+            and cur_len >= min_semantic_chars
+            and sims[idx - 1] < semantic_threshold
+        )
+        exceeds_budget = cur_units and (cur_len + unit_len + 1 > chunk_size)
+
+        if is_semantic_break or exceeds_budget:
+            parts.append("\n".join(cur_units).strip())
+            carried = _collect_sentence_overlap(cur_units, overlap)
+            # Ensure carried overlap leaves room for the incoming unit.
+            while carried and sum(len(x) + 1 for x in carried) + unit_len > chunk_size:
+                carried.pop(0)
+            cur_units = carried
+            cur_len = sum(len(x) + 1 for x in cur_units)
+
+        # Fallback only if a single non-table sentence itself exceeds chunk_size.
+        if not cur_units and unit_len > chunk_size and not unit.lstrip().startswith("|"):
+            sub_parts = _split_with_overlap(unit, chunk_size, overlap)
+            parts.extend(sub_parts[:-1])
+            cur_units = [sub_parts[-1]]
+            cur_len = len(sub_parts[-1])
+        else:
+            cur_units.append(unit)
+            cur_len += unit_len + 1
+
+    if cur_units:
+        tail = "\n".join(cur_units).strip()
+        if tail and (not parts or tail != parts[-1]):
+            parts.append(tail)
+    return parts
+
+
 def chunk_sections(
     doc_id: str,
     sections: list[tuple[str, str]],
     *,
     chunk_size: int = 450,
     chunk_overlap: int = 80,
+    strategy: str = "sentence",
+    semantic_threshold: float = 0.45,
+    embed_batch_fn: Callable[[list[str]], list[list[float]]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Section-aware recursive character/sentence window chunker with explicit overlap."""
-    chunks: list[dict[str, Any]] = []
+    """Section-aware NLP dynamic chunker (`fixed` | `sentence` | `semantic`) with overlap."""
+    strat = strategy if strategy in VALID_CHUNK_STRATEGIES else "sentence"
     step_overlap = min(chunk_overlap, max(0, chunk_size // 3))
 
+    pending: list[tuple[str, str]] = []
     for locator, text in sections:
         clean_text = text.strip()
         if not clean_text:
             continue
-        parts = _split_with_overlap(clean_text, chunk_size, step_overlap)
-        for part_idx, part_text in enumerate(parts, start=1):
-            chunk_idx = len(chunks)
-            part_locator = locator if len(parts) == 1 else f"{locator}#part{part_idx}"
-            chunks.append(
-                {
-                    "id": f"{doc_id}-c{chunk_idx:02d}",
-                    "chunk_index": chunk_idx,
-                    "locator": part_locator,
-                    "content": part_text,
-                    "token_count": estimate_tokens(part_text),
-                    "embedding": embed_text(part_text),
-                }
+        if strat == "fixed":
+            parts = _split_with_overlap(clean_text, chunk_size, step_overlap)
+        else:
+            parts = _split_sentence_dynamic(
+                clean_text,
+                chunk_size,
+                step_overlap,
+                semantic=(strat == "semantic"),
+                semantic_threshold=semantic_threshold,
+                embed_batch_fn=embed_batch_fn,
             )
+        for part_idx, part_text in enumerate(parts, start=1):
+            part_locator = locator if len(parts) == 1 else f"{locator}#part{part_idx}"
+            pending.append((part_locator, part_text))
+
+    if not pending:
+        return []
+
+    texts = [p[1] for p in pending]
+    embeddings = embed_batch_fn(texts) if embed_batch_fn else [embed_text(t) for t in texts]
+
+    chunks: list[dict[str, Any]] = []
+    for chunk_idx, ((part_locator, part_text), vec) in enumerate(
+        zip(pending, embeddings, strict=True)
+    ):
+        chunks.append(
+            {
+                "id": f"{doc_id}-c{chunk_idx:02d}",
+                "chunk_index": chunk_idx,
+                "locator": part_locator,
+                "content": part_text,
+                "token_count": estimate_tokens(part_text),
+                "embedding": vec,
+            }
+        )
     return chunks
 
 
@@ -242,11 +431,149 @@ def build_safe_fts_query(query: str) -> str:
     return " OR ".join(terms[:14])
 
 
+def embed_texts_ollama(
+    texts: list[str],
+    *,
+    model: str = "nomic-embed-text",
+    base_url: str = "http://127.0.0.1:11434",
+    timeout: float = 60.0,
+) -> list[list[float]]:
+    """Batch-embed texts via local Ollama `/api/embed` and L2-normalize every vector."""
+    if not texts:
+        return []
+    url = f"{base_url.rstrip('/')}/api/embed"
+    payload = {"model": model, "input": texts}
+    with httpx.Client(timeout=timeout) as client:
+        resp = client.post(url, json=payload)
+        resp.raise_for_status()
+        data = resp.json()
+    raw_vecs = data.get("embeddings") or []
+    if len(raw_vecs) != len(texts):
+        raise ValueError(
+            f"Ollama /api/embed returned {len(raw_vecs)} vectors for {len(texts)} inputs"
+        )
+    normalized: list[list[float]] = []
+    for raw in raw_vecs:
+        arr = np.array(raw, dtype=np.float32)
+        norm = float(np.linalg.norm(arr))
+        if norm > 0:
+            arr /= norm
+        normalized.append([round(float(x), 6) for x in arr])
+    return normalized
+
+
 class RAGEngine:
     """4-mode retrieval engine (BM25, Dense, Hybrid RRF, Hybrid+Rerank) backed by SQLite."""
 
-    def __init__(self, db: Database) -> None:
+    def __init__(
+        self,
+        db: Database,
+        *,
+        embedding_provider: str = "hash",
+        ollama_embed_model: str = "nomic-embed-text",
+        ollama_base_url: str = "http://127.0.0.1:11434",
+        default_chunk_strategy: str = "sentence",
+    ) -> None:
         self.db = db
+        self.embedding_provider = embedding_provider
+        self.ollama_embed_model = ollama_embed_model
+        self.ollama_base_url = ollama_base_url
+        self.default_chunk_strategy = (
+            default_chunk_strategy
+            if default_chunk_strategy in VALID_CHUNK_STRATEGIES
+            else "sentence"
+        )
+        self.embedding_dim = EMBED_DIM
+        self.last_embedding_fallback = False
+        self._query_embed_cache: dict[tuple[str, str], list[float]] = {}
+
+    @property
+    def active_embedding_model(self) -> str:
+        if self.embedding_provider == "ollama":
+            return f"ollama:{self.ollama_embed_model}"
+        return EMBEDDING_MODEL
+
+    def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        """Embed a batch of texts using active provider (with safe hash fallback)."""
+        if not texts:
+            return []
+        if self.embedding_provider == "ollama":
+            try:
+                vecs = embed_texts_ollama(
+                    texts,
+                    model=self.ollama_embed_model,
+                    base_url=self.ollama_base_url,
+                )
+                if vecs:
+                    self.embedding_dim = len(vecs[0])
+                self.last_embedding_fallback = False
+                return vecs
+            except Exception:
+                self.last_embedding_fallback = True
+        self.embedding_dim = EMBED_DIM
+        return [embed_text(t) for t in texts]
+
+    def embed_query(self, query: str) -> list[float]:
+        """Embed a single search query with bounded in-memory caching."""
+        ckey = (self.active_embedding_model, query)
+        cached = self._query_embed_cache.get(ckey)
+        if cached is not None:
+            return cached
+        prefixed = (
+            f"search_query: {query}"
+            if self.embedding_provider == "ollama" and "nomic" in self.ollama_embed_model.lower()
+            else query
+        )
+        vec = self.embed_batch([prefixed])[0]
+        if len(self._query_embed_cache) >= 256:
+            self._query_embed_cache.clear()
+        self._query_embed_cache[ckey] = vec
+        return vec
+
+    def reindex_embeddings(
+        self,
+        *,
+        embedding_provider: str | None = None,
+        ollama_embed_model: str | None = None,
+    ) -> dict[str, Any]:
+        """Re-embed every stored chunk in SQLite when switching embedding models."""
+        t0 = time.perf_counter()
+        if embedding_provider is not None:
+            if embedding_provider not in {"hash", "ollama"}:
+                raise ValueError("embedding_provider must be 'hash' or 'ollama'")
+            self.embedding_provider = embedding_provider
+        if ollama_embed_model:
+            self.ollama_embed_model = ollama_embed_model
+        self._query_embed_cache.clear()
+
+        all_chunks = self.db.get_all_chunks()
+        if not all_chunks:
+            return {
+                "reindexed_chunks": 0,
+                "embedding_provider": self.embedding_provider,
+                "embedding_model": self.active_embedding_model,
+                "embedding_dim": self.embedding_dim,
+                "fallback_used": self.last_embedding_fallback,
+                "latency_ms": 0.0,
+            }
+
+        texts = [
+            f"search_document: {r['doc_title']} ({r['locator']}): {r['content']}"
+            if self.embedding_provider == "ollama" and "nomic" in self.ollama_embed_model.lower()
+            else f"{r['doc_title']} ({r['locator']}): {r['content']}"
+            for r in all_chunks
+        ]
+        vecs = self.embed_batch(texts)
+        updates = [(r["chunk_id"], v) for r, v in zip(all_chunks, vecs, strict=True)]
+        count = self.db.update_chunk_embeddings(updates)
+        return {
+            "reindexed_chunks": count,
+            "embedding_provider": self.embedding_provider,
+            "embedding_model": self.active_embedding_model,
+            "embedding_dim": len(vecs[0]) if vecs else self.embedding_dim,
+            "fallback_used": self.last_embedding_fallback,
+            "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
 
     def ingest_document(
         self,
@@ -258,11 +585,25 @@ class RAGEngine:
         doc_type: str = "policy",
         chunk_size: int = 450,
         chunk_overlap: int = 80,
+        chunk_strategy: str | None = None,
+        semantic_threshold: float = 0.45,
     ) -> dict[str, Any]:
-        """Parse, chunk, embed, and index a document into SQLite + FTS5."""
+        """Parse, dynamically chunk, embed, and index a document into SQLite + FTS5."""
         sha256, sections = parse_document_bytes(filename, content_bytes)
+        strat = chunk_strategy or self.default_chunk_strategy
+        def _embed_doc_chunks(texts: list[str]) -> list[list[float]]:
+            if self.embedding_provider == "ollama" and "nomic" in self.ollama_embed_model.lower():
+                return self.embed_batch([f"search_document: {title}: {t}" for t in texts])
+            return self.embed_batch(texts)
+
         chunks = chunk_sections(
-            doc_id, sections, chunk_size=chunk_size, chunk_overlap=chunk_overlap
+            doc_id,
+            sections,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            strategy=strat,
+            semantic_threshold=semantic_threshold,
+            embed_batch_fn=_embed_doc_chunks,
         )
         total_chars = sum(len(text) for _, text in sections)
         doc_meta = {
@@ -276,7 +617,12 @@ class RAGEngine:
         }
         self.db.upsert_document(doc_meta)
         self.db.replace_document_chunks(doc_id, title, chunks)
-        return {**doc_meta, "embedding_model": EMBEDDING_MODEL}
+        return {
+            **doc_meta,
+            "embedding_model": self.active_embedding_model,
+            "embedding_dim": self.embedding_dim,
+            "chunk_strategy": strat,
+        }
 
     def search(
         self,
@@ -303,16 +649,18 @@ class RAGEngine:
     def _search_single(self, query: str, *, mode: str, top_k: int) -> dict[str, Any]:
         t0 = time.perf_counter()
         pool_size = max(top_k * 3, 12)
-        bm25_hits = self._search_bm25(query, limit=pool_size)
-        dense_hits = self._search_dense(query, limit=pool_size)
 
         if mode == "bm25":
-            hits = bm25_hits[:top_k]
+            hits = self._search_bm25(query, limit=pool_size)[:top_k]
         elif mode == "dense":
-            hits = dense_hits[:top_k]
+            hits = self._search_dense(query, limit=pool_size)[:top_k]
         elif mode == "hybrid_rrf":
+            bm25_hits = self._search_bm25(query, limit=pool_size)
+            dense_hits = self._search_dense(query, limit=pool_size)
             hits = self._fuse_rrf(bm25_hits, dense_hits)[:top_k]
         elif mode == "hybrid_rerank":
+            bm25_hits = self._search_bm25(query, limit=pool_size)
+            dense_hits = self._search_dense(query, limit=pool_size)
             rrf_candidates = self._fuse_rrf(bm25_hits, dense_hits)[:pool_size]
             hits = self.rerank(query, rrf_candidates)[:top_k]
         else:
@@ -356,14 +704,24 @@ class RAGEngine:
         return hits
 
     def _search_dense(self, query: str, *, limit: int) -> list[dict[str, Any]]:
-        q_vec = np.array(embed_text(query), dtype=np.float32)
+        q_vec = np.array(self.embed_query(query), dtype=np.float32)
         q_norm = float(np.linalg.norm(q_vec))
         all_chunks = self.db.get_all_chunks()
+        # Transformer embeddings (e.g. nomic-embed-text) have higher cosine baseline than
+        # sparse hash vectors; a higher floor prevents unrelated out-of-scope bleed.
+        min_sim = 0.50 if self.embedding_provider == "ollama" else 0.05
         scored: list[tuple[float, dict[str, Any]]] = []
         for row in all_chunks:
             c_vec = np.array(json.loads(row["embedding_json"]), dtype=np.float32)
-            sim = float(np.dot(q_vec, c_vec)) if q_norm > 0 else 0.0
-            if sim <= 0.05:
+            if c_vec.shape != q_vec.shape:
+                continue
+            c_norm = float(np.linalg.norm(c_vec))
+            sim = (
+                float(np.dot(q_vec, c_vec) / (q_norm * c_norm))
+                if (q_norm > 0 and c_norm > 0)
+                else 0.0
+            )
+            if sim <= min_sim:
                 continue
             scored.append((sim, row))
 

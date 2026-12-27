@@ -25,8 +25,19 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--ollama-model",
-        default=os.environ.get("OLLAMA_MODEL", "qwen3:8b"),
-        help="Ollama model name when --llm ollama (default: qwen3:8b)",
+        default=os.environ.get("OLLAMA_MODEL", "qwen3:8b-q4_K_M"),
+        help="Ollama model name when --llm ollama (default: qwen3:8b-q4_K_M)",
+    )
+    parser.add_argument(
+        "--embed",
+        choices=("hash", "ollama"),
+        default=os.environ.get("EMBEDDING_PROVIDER", "hash"),
+        help="Embedding provider backend (default: hash; use ollama for nomic-embed-text 768d)",
+    )
+    parser.add_argument(
+        "--embed-model",
+        default=os.environ.get("OLLAMA_EMBED_MODEL", "nomic-embed-text"),
+        help="Ollama embedding model when --embed ollama (default: nomic-embed-text)",
     )
     parser.add_argument(
         "--no-seed",
@@ -46,11 +57,18 @@ def main() -> None:
     args = parse_args()
     os.environ["LLM_PROVIDER"] = args.llm
     os.environ["OLLAMA_MODEL"] = args.ollama_model
+    os.environ["EMBEDDING_PROVIDER"] = args.embed
+    os.environ["OLLAMA_EMBED_MODEL"] = args.embed_model
 
     from src.api import create_app
     from src.config import Settings
 
-    cfg = Settings(llm_provider=args.llm, ollama_model=args.ollama_model)
+    cfg = Settings(
+        llm_provider=args.llm,
+        ollama_model=args.ollama_model,
+        embedding_provider=args.embed,
+        ollama_embed_model=args.embed_model,
+    )
     app = create_app(settings=cfg, auto_seed=not args.no_seed)
     counts = app.state.db.counts()
 
@@ -62,6 +80,8 @@ def main() -> None:
     print(f"  Swagger OpenAPI : {url}api/docs")
     print(f"  MCP JSON-RPC    : {url}mcp")
     print(f"  LLM Provider    : {cfg.llm_provider} ({cfg.effective_model})")
+    rag_eng = app.state.rag
+    print(f"  Embedding Model : {rag_eng.active_embedding_model} ({rag_eng.embedding_dim}d)")
     print(f"  SQLite DB       : {cfg.sqlite_path}")
     print(
         f"  Indexed Corpus  : {counts['documents']} docs · "

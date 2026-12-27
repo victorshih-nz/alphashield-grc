@@ -13,12 +13,35 @@ import re
 import time
 from collections.abc import AsyncIterator
 from dataclasses import asdict, dataclass
-from typing import Any
+from typing import Any, Literal
 
 import httpx
+from pydantic import BaseModel, Field, ValidationError
 
 from src.config import Settings
 from src.context import detect_prompt_injection, estimate_tokens
+
+
+class CitationRefSchema(BaseModel):
+    """Constrained JSON schema for a single grounded evidence citation."""
+
+    chunk_id: str = Field(..., min_length=1)
+    locator: str = Field(default="")
+
+
+class AuditAssessmentSchema(BaseModel):
+    """Constrained JSON Schema for Structured Outputs (eliminates regex parsing drift)."""
+
+    posture: Literal[
+        "design_adequate",
+        "evidence_stale",
+        "insufficient_evidence",
+        "ineffective",
+        "review_required",
+        "out_of_scope",
+    ]
+    answer: str = Field(..., min_length=1)
+    citations: list[CitationRefSchema] = Field(default_factory=list)
 
 # GPT-4o-mini cloud-equivalent pricing ($/1M tokens) for consistent cost observability.
 INPUT_COST_PER_1M_USD = 0.15
@@ -84,6 +107,7 @@ class LLMResult:
     latency_ms: float
     retries: int = 0
     fallback_used: bool = False
+    structured_output_valid: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -162,7 +186,7 @@ class LLMClient:
     def _call_remote_provider(self, system_prompt: str, user_prompt: str) -> tuple[str, int, int]:
         if self.settings.llm_provider == "ollama":
             url = f"{self.settings.ollama_base_url.rstrip('/')}/api/chat"
-            payload = {
+            payload: dict[str, Any] = {
                 "model": self.settings.effective_model,
                 "stream": False,
                 "think": False,
@@ -172,6 +196,8 @@ class LLMClient:
                     {"role": "user", "content": user_prompt},
                 ],
             }
+            if self.settings.use_structured_outputs:
+                payload["format"] = AuditAssessmentSchema.model_json_schema()
             with httpx.Client(timeout=90.0) as client:
                 resp = client.post(url, json=payload)
                 resp.raise_for_status()
@@ -200,6 +226,15 @@ class LLMClient:
                     {"role": "user", "content": user_prompt},
                 ],
             }
+            if self.settings.use_structured_outputs:
+                payload["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "audit_assessment",
+                        "strict": True,
+                        "schema": AuditAssessmentSchema.model_json_schema(),
+                    },
+                }
             with httpx.Client(timeout=45.0) as client:
                 resp = client.post(url, headers=headers, json=payload)
                 resp.raise_for_status()
@@ -226,8 +261,49 @@ class LLMClient:
         clean_text = _THINK_BLOCK_RE.sub("", raw_text).strip()
         chunk_map = {str(c["chunk_id"]): c for c in chunks}
 
-        # Preserve BOTH grounded and fabricated chunk IDs so critic_verifier catches real
-        # LLM hallucinations instead of silently masking or fabricating fallback citations.
+        # 1. Preferred path: Structured Outputs JSON Schema validation (zero regex drift).
+        if clean_text.startswith("{"):
+            try:
+                parsed = AuditAssessmentSchema.model_validate_json(clean_text)
+                citations: list[dict[str, str]] = []
+                seen_ids: set[str] = set()
+                for ref in parsed.citations:
+                    cid = ref.chunk_id.strip()
+                    if not cid or cid in seen_ids:
+                        continue
+                    seen_ids.add(cid)
+                    if cid in chunk_map:
+                        citations.append(self._make_citation(chunk_map[cid]))
+                    else:
+                        citations.append(
+                            {
+                                "chunk_id": cid,
+                                "doc_id": "UNGROUNDED",
+                                "doc_title": "Unverified Citation",
+                                "locator": ref.locator or "unverified",
+                                "quote": "",
+                            }
+                        )
+                posture = "review_required" if prompt_injection_detected else parsed.posture
+                total_tok = in_tok + out_tok
+                return LLMResult(
+                    answer=parsed.answer.strip(),
+                    proposed_posture=posture,
+                    citations=citations,
+                    input_tokens=in_tok,
+                    output_tokens=out_tok,
+                    total_tokens=total_tok,
+                    estimated_cost_usd=estimate_cost_usd(in_tok, out_tok),
+                    model=self.settings.effective_model,
+                    provider=self.settings.llm_provider,
+                    latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+                    retries=retries,
+                    structured_output_valid=True,
+                )
+            except (ValidationError, ValueError):
+                pass  # Fall through cleanly to legacy text parser if non-JSON.
+
+        # 2. Legacy text parser fallback: preserve BOTH grounded & fabricated chunk IDs.
         raw_cited_ids = list(dict.fromkeys(_CHUNK_REF_RE.findall(clean_text)))
         citations: list[dict[str, str]] = []
         for cid in raw_cited_ids:
@@ -477,6 +553,7 @@ class LLMClient:
             model=self.settings.effective_model,
             provider=self.settings.llm_provider,
             latency_ms=round((time.perf_counter() - t0) * 1000.0, 2),
+            structured_output_valid=True,
         )
 
     @staticmethod

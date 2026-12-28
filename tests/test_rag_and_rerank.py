@@ -158,3 +158,46 @@ def test_semantic_dynamic_chunker_splits_on_topic_shift() -> None:
     assert len(chunks) >= 2
     assert "FIDO2" in chunks[0]["content"]
     assert any("GST" in c["content"] or "IRD" in c["content"] for c in chunks[1:])
+
+
+def test_organization_and_control_tag_metadata_filtering(tmp_path: Path) -> None:
+    db = Database(str(tmp_path / "meta.db"))
+    rag = RAGEngine(db)
+    rag.ingest_document(
+        doc_id="DOC-STD",
+        title="NIST AI RMF 1.0",
+        filename="nist_ai.md",
+        content_bytes=b"# NIST AI RMF\nGOVERN and MEASURE controls require AI risk inventory.",
+        doc_type="policy",
+        organization="Public Standard",
+        control_tags="NIST-AI-RMF, ISO-42001",
+    )
+    rag.ingest_document(
+        doc_id="DOC-KP",
+        title="KiwiPay AI Evidence",
+        filename="kiwipay_ai.md",
+        content_bytes=b"# KiwiPay AI Policy\nDraft v0.4 missing AI risk inventory sign-off.",
+        doc_type="evidence",
+        organization="KiwiPay",
+        control_tags="NIST-AI-RMF, A.5.1",
+    )
+    rag.ingest_document(
+        doc_id="DOC-FP",
+        title="FinPay Access Evidence",
+        filename="finpay_ac.md",
+        content_bytes=b"# FinPay Access\nPrivileged FIDO2 MFA review complete for A.5.15.",
+        doc_type="evidence",
+        organization="Aotearoa FinPay",
+        control_tags="A.5.15",
+    )
+
+    # Filtering by KiwiPay includes KiwiPay + Public Standard, excluding Aotearoa FinPay
+    res_kp = rag.search("AI risk inventory FIDO2 MFA", organization="KiwiPay", top_k=5)
+    doc_ids = {h["doc_id"] for h in res_kp["hits"]}
+    assert "DOC-KP" in doc_ids
+    assert "DOC-STD" in doc_ids
+    assert "DOC-FP" not in doc_ids
+
+    # Filtering by control_tag restricts strictly to tagged documents
+    res_tag = rag.search("AI risk inventory", control_tag="ISO-42001", top_k=5)
+    assert [h["doc_id"] for h in res_tag["hits"]] == ["DOC-STD"]

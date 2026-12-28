@@ -180,9 +180,30 @@ def test_25_case_golden_eval_and_document_upload_and_mcp_endpoint(tmp_path: Path
         },
     )
     assert up.status_code == 201
+    assert up.json()["duplicate"] is False
     doc_id = up.json()["document"]["id"]
     chunks = client.get(f"/api/documents/{doc_id}/chunks").json()["items"]
     assert len(chunks) == 1
+
+    # 1b. Uploading the identical file again triggers SHA-256 deduplication (no duplicate chunks)
+    up_dup = client.post(
+        "/api/documents/upload",
+        data={
+            "title": "Custom Test Policy (Re-upload)",
+            "doc_type": "policy",
+        },
+        files={
+            "file": (
+                "custom_copy.md",
+                b"# Policy\nAll API keys rotate every 90 days.",
+                "text/markdown",
+            )
+        },
+    )
+    assert up_dup.status_code == 200
+    assert up_dup.json()["duplicate"] is True
+    assert up_dup.json()["chunks_created"] == 0
+    assert up_dup.json()["document"]["id"] == doc_id
 
     # 2. MCP JSON-RPC endpoint
     mcp_res = client.post("/mcp", json={"jsonrpc": "2.0", "id": 9, "method": "tools/list"})
@@ -214,3 +235,71 @@ def test_rate_limiter_enforces_429(tmp_path: Path) -> None:
     statuses = [client.get("/api/documents").status_code for _ in range(12)]
     assert 200 in statuses
     assert 429 in statuses
+
+
+def test_auditor_override_csv_export_and_pending_thread_dismissal(tmp_path: Path) -> None:
+    client = _make_client(tmp_path)
+
+    # 1. Run a stale-evidence control requiring human gate
+    resp = client.post(
+        "/api/agent/stream",
+        json={
+            "query": "Assess A.8.13 PostgreSQL backup restore drill freshness",
+            "role": "auditor",
+            "require_approval": True,
+        },
+    )
+    assert resp.status_code == 200
+    events = [
+        json.loads(line[5:].strip())
+        for line in resp.text.splitlines()
+        if line.startswith("data:")
+    ]
+    intr = next(e for e in events if e["type"] == "interrupt")
+    assert intr["proposed_posture"] == "evidence_stale"
+
+    # 2. Auditor overrides AI proposal to green (e.g. verified compensating control)
+    r_ov = client.post(
+        "/api/agent/resume",
+        json={
+            "thread_id": intr["thread_id"],
+            "approved": True,
+            "reviewer": "Lead Auditor",
+            "note": "Verified fresh DR failover executed under change ticket CHG-2026-88.",
+            "role": "auditor",
+            "expected_checkpoint_id": intr["checkpoint_id"],
+            "expected_payload_sha256": intr["payload_sha256"],
+            "final_posture_override": "green",
+            "action_required": "none_compliant",
+        },
+    )
+    assert r_ov.status_code == 200
+    dec = r_ov.json()["decision"]
+    assert dec["ai_proposed_posture"] == "evidence_stale"
+    assert dec["posture"] == "green"
+    assert dec["human_override"] is True
+    assert dec["action_required"] == "none_compliant"
+
+    # 3. Export CSV compliance checklist contains override + action + pinned hashes
+    csv_resp = client.get("/api/audit/decisions/export.csv")
+    assert csv_resp.status_code == 200
+    assert "text/csv" in csv_resp.headers["content-type"]
+    csv_text = csv_resp.text
+    assert "ai_proposed_posture,final_posture,human_override,action_required" in csv_text
+    assert "evidence_stale,green,YES,none_compliant" in csv_text
+
+    # 4. Create an abandoned awaiting_approval thread and dismiss it cleanly
+    resp2 = client.post(
+        "/api/agent/stream",
+        json={
+            "query": "Check A.5.15 privileged access review",
+            "role": "auditor",
+            "require_approval": True,
+        },
+    )
+    assert resp2.status_code == 200
+    dis = client.post("/api/agent/threads/dismiss-pending")
+    assert dis.status_code == 200
+    assert dis.json()["dismissed"] >= 1
+    threads = client.get("/api/agent/threads").json()["items"]
+    assert all(t["status"] != "awaiting_approval" for t in threads)

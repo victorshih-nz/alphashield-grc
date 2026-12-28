@@ -279,6 +279,14 @@
                   <input type="checkbox" id="agent-require-approval" checked>
                   <span>Require Human Approval Gate (High-Risk Action)</span>
                 </label>
+                <label for="agent-org-filter" class="sr-only">Organization Scope</label>
+                <select id="agent-org-filter" class="select-input select-sm" title="Scope retrieval to an organization (+ Public Standards)">
+                  <option value="">Org: All</option>
+                </select>
+                <label for="agent-tag-filter" class="sr-only">Control Tag Filter</label>
+                <select id="agent-tag-filter" class="select-input select-sm mono" title="Filter retrieval by control tag">
+                  <option value="">Control: All</option>
+                </select>
                 <span class="turn-counter mono" id="agent-turn-counter">Turn 0 · 0 msgs</span>
               </div>
 
@@ -366,6 +374,31 @@
 
               <div class="hitl-form-grid">
                 <div class="field-group">
+                  <label class="field-label" for="hitl-posture-override">Final Posture (Auditor Override)</label>
+                  <select id="hitl-posture-override" class="select-input mono">
+                    <option value="">Accept AI Proposal (default)</option>
+                    <option value="green">green — Compliant (Auditor Verified / Override)</option>
+                    <option value="design_adequate">design_adequate — Adequate (Pending)</option>
+                    <option value="insufficient_evidence">insufficient_evidence — Missing Proof</option>
+                    <option value="evidence_stale">evidence_stale — Expired / Overdue</option>
+                    <option value="ineffective">ineffective — Policy / Law Conflict</option>
+                    <option value="review_required">review_required — Escalate / Quarantine</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="hitl-action-required">Evidence Action (Compliance Checklist)</label>
+                  <select id="hitl-action-required" class="select-input">
+                    <option value="none_compliant">None — Compliant (證據 OK，結案)</option>
+                    <option value="supplement_evidence">Supplement Evidence (需補充證據)</option>
+                    <option value="replace_stale_evidence">Replace Stale Evidence (需更換過期證據)</option>
+                    <option value="remediate_conflict">Remediate Policy Conflict (修正衝突 / CAPA)</option>
+                    <option value="further_review">Further Review (持續覆核 / 補查)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="hitl-form-grid">
+                <div class="field-group">
                   <label class="field-label" for="hitl-reviewer">Reviewer Identity</label>
                   <input type="text" id="hitl-reviewer" class="input-text" value="alice.auditor@alphashield.nz" placeholder="auditor@company.com">
                 </div>
@@ -445,7 +478,10 @@
                   <h2 class="card-title">Persistent Threads</h2>
                   <span class="pill pill-grey mono" id="threads-count-pill">0</span>
                 </div>
-                <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-threads">Refresh</button>
+                <div class="eval-toolbar-actions">
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-clear-pending-threads" title="Dismiss all unreviewed awaiting_approval threads">Clear Pending</button>
+                  <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-threads">Refresh</button>
+                </div>
               </div>
               <p class="card-hint">SQLite-checkpointed LangGraph threads survive server restarts. Click any <strong>interrupted</strong> thread to inspect &amp; resume its approval gate.</p>
               <div class="threads-list" id="agent-threads-list">
@@ -502,6 +538,20 @@
                   <option value="5" selected>5</option>
                   <option value="8">8</option>
                   <option value="10">10</option>
+                </select>
+              </div>
+
+              <div class="inline-field">
+                <label class="field-label" for="rag-org-filter">Organization</label>
+                <select id="rag-org-filter" class="select-input">
+                  <option value="">All Organizations</option>
+                </select>
+              </div>
+
+              <div class="inline-field">
+                <label class="field-label" for="rag-tag-filter">Control Tag</label>
+                <select id="rag-tag-filter" class="select-input mono">
+                  <option value="">All Controls</option>
                 </select>
               </div>
 
@@ -615,6 +665,17 @@
                     <option value="vendor_evidence">vendor_evidence</option>
                     <option value="procedure">procedure</option>
                   </select>
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label class="field-label" for="upload-org">Organization (Tenant Scope)</label>
+                  <input type="text" id="upload-org" class="input-text" placeholder="e.g. KiwiPay or Public Standard">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="upload-control-tags">Control Tags (comma-separated, auto-detected if blank)</label>
+                  <input type="text" id="upload-control-tags" class="input-text mono" placeholder="e.g. A.5.15, A.8.5, NIST-AI-RMF">
                 </div>
               </div>
 
@@ -889,16 +950,20 @@
               <h2 class="card-title">Immutable Audit Decisions Ledger</h2>
               <span class="pill pill-green mono" id="ledger-count-pill">0 decisions</span>
             </div>
-            <button type="button" class="btn btn-secondary btn-xs" id="btn-refresh-decisions">Refresh Ledger</button>
+            <div class="eval-toolbar-actions">
+              <a class="btn btn-primary btn-xs" id="btn-export-decisions-csv" href="/api/audit/decisions/export.csv" download="alphashield_compliance_checklist.csv">Export Checklist (CSV)</a>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-refresh-decisions">Refresh Ledger</button>
+            </div>
           </div>
-          <p class="card-hint">Every human sign-off pins the frozen LangGraph <code>checkpoint_id</code> and canonical <code>payload_sha256</code> onto <code>audit_decisions</code> so state drift stays visible in disputes.</p>
+          <p class="card-hint">Every human sign-off pins the frozen LangGraph <code>checkpoint_id</code>, canonical <code>payload_sha256</code>, auditor override status, and follow-up evidence action onto <code>audit_decisions</code>.</p>
           <div class="table-wrap">
             <table class="data-table">
               <thead>
                 <tr>
                   <th>Decision ID</th>
                   <th>Control</th>
-                  <th>Posture</th>
+                  <th>AI → Final Posture</th>
+                  <th>Evidence Action</th>
                   <th>Approved</th>
                   <th>Reviewer</th>
                   <th>Pinned Checkpoint ID</th>
@@ -907,7 +972,7 @@
               </thead>
               <tbody id="audit-decisions-tbody">
                 <tr>
-                  <td colspan="7" class="table-empty">No human-approved audit decisions recorded yet.</td>
+                  <td colspan="8" class="table-empty">No human-approved audit decisions recorded yet.</td>
                 </tr>
               </tbody>
             </table>

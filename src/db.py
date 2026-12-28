@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS documents (
     title TEXT NOT NULL,
     filename TEXT NOT NULL,
     doc_type TEXT NOT NULL,
+    organization TEXT NOT NULL DEFAULT '',
+    control_tags_json TEXT NOT NULL DEFAULT '[]',
     sha256 TEXT NOT NULL,
     char_count INTEGER NOT NULL,
     chunk_count INTEGER NOT NULL,
@@ -70,7 +72,10 @@ CREATE TABLE IF NOT EXISTS audit_decisions (
     checkpoint_id TEXT NOT NULL DEFAULT '',
     payload_sha256 TEXT NOT NULL DEFAULT '',
     control_code TEXT NOT NULL,
+    ai_proposed_posture TEXT NOT NULL DEFAULT '',
     posture TEXT NOT NULL,
+    human_override INTEGER NOT NULL DEFAULT 0,
+    action_required TEXT NOT NULL DEFAULT 'none_compliant',
     approved INTEGER NOT NULL,
     reviewer TEXT NOT NULL,
     note TEXT NOT NULL,
@@ -151,7 +156,28 @@ class Database:
             self._conn.commit()
 
     def _ensure_migrations(self) -> None:
-        """Idempotently add v1.1 immutable audit columns on pre-existing SQLite databases."""
+        """Idempotently add v1.1/v1.2 columns & indexes on pre-existing SQLite databases."""
+        doc_cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(documents)").fetchall()
+        }
+        if "organization" not in doc_cols:
+            self._conn.execute(
+                "ALTER TABLE documents ADD COLUMN organization TEXT NOT NULL DEFAULT ''"
+            )
+        if "control_tags_json" not in doc_cols:
+            self._conn.execute(
+                "ALTER TABLE documents ADD COLUMN control_tags_json TEXT NOT NULL DEFAULT '[]'"
+            )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_documents_sha256 ON documents(sha256)"
+        )
+        # Backfill seeded FinPay docs if organization is blank.
+        self._conn.execute(
+            "UPDATE documents SET organization = 'Aotearoa FinPay' "
+            "WHERE id LIKE 'FIN-%' AND organization = ''"
+        )
+
         cols = {
             row["name"]
             for row in self._conn.execute("PRAGMA table_info(audit_decisions)").fetchall()
@@ -163,6 +189,20 @@ class Database:
         if "payload_sha256" not in cols:
             self._conn.execute(
                 "ALTER TABLE audit_decisions ADD COLUMN payload_sha256 TEXT NOT NULL DEFAULT ''"
+            )
+        if "ai_proposed_posture" not in cols:
+            self._conn.execute(
+                "ALTER TABLE audit_decisions "
+                "ADD COLUMN ai_proposed_posture TEXT NOT NULL DEFAULT ''"
+            )
+        if "human_override" not in cols:
+            self._conn.execute(
+                "ALTER TABLE audit_decisions ADD COLUMN human_override INTEGER NOT NULL DEFAULT 0"
+            )
+        if "action_required" not in cols:
+            self._conn.execute(
+                "ALTER TABLE audit_decisions "
+                "ADD COLUMN action_required TEXT NOT NULL DEFAULT 'none_compliant'"
             )
         self._conn.execute(
             """
@@ -184,16 +224,28 @@ class Database:
             return int(row["cnt"]) if row else 0
 
     def upsert_document(self, doc: dict[str, Any]) -> None:
+        tags = doc.get("control_tags")
+        tags_json = (
+            json.dumps(list(tags))
+            if isinstance(tags, list | tuple)
+            else str(doc.get("control_tags_json") or "[]")
+        )
+        org = str(doc.get("organization") or "").strip()
+        if not org and str(doc.get("id", "")).startswith("FIN-"):
+            org = "Aotearoa FinPay"
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO documents
-                    (id, title, filename, doc_type, sha256, char_count, chunk_count, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, title, filename, doc_type, organization, control_tags_json,
+                     sha256, char_count, chunk_count, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title=excluded.title,
                     filename=excluded.filename,
                     doc_type=excluded.doc_type,
+                    organization=excluded.organization,
+                    control_tags_json=excluded.control_tags_json,
                     sha256=excluded.sha256,
                     char_count=excluded.char_count,
                     chunk_count=excluded.chunk_count,
@@ -204,6 +256,8 @@ class Database:
                     doc["title"],
                     doc["filename"],
                     doc["doc_type"],
+                    org,
+                    tags_json,
                     doc["sha256"],
                     int(doc["char_count"]),
                     int(doc["chunk_count"]),
@@ -257,24 +311,71 @@ class Database:
             )
             self._conn.commit()
 
+    @staticmethod
+    def _decode_doc(row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        raw_tags = item.pop("control_tags_json", "[]")
+        try:
+            item["control_tags"] = list(json.loads(raw_tags or "[]"))
+        except Exception:
+            item["control_tags"] = []
+        return item
+
     def list_documents(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT * FROM documents ORDER BY created_at DESC, id ASC"
             ).fetchall()
-            return [dict(r) for r in rows]
+            return [self._decode_doc(r) for r in rows]
 
     def get_document(self, doc_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute("SELECT * FROM documents WHERE id = ?", (doc_id,)).fetchone()
-            return dict(row) if row else None
+            return self._decode_doc(row) if row else None
+
+    def get_document_by_sha256(self, sha256: str) -> dict[str, Any] | None:
+        if not sha256:
+            return None
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM documents WHERE sha256 = ? ORDER BY created_at ASC LIMIT 1",
+                (sha256,),
+            ).fetchone()
+            return self._decode_doc(row) if row else None
+
+    def update_document_metadata(
+        self,
+        doc_id: str,
+        *,
+        organization: str | None = None,
+        control_tags: list[str] | None = None,
+    ) -> dict[str, Any] | None:
+        doc = self.get_document(doc_id)
+        if doc is None:
+            return None
+        new_org = doc.get("organization", "") if organization is None else organization.strip()
+        new_tags = doc.get("control_tags", []) if control_tags is None else list(control_tags)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE documents SET organization = ?, control_tags_json = ? WHERE id = ?",
+                (new_org, json.dumps(new_tags), doc_id),
+            )
+            self._conn.commit()
+        return self.get_document(doc_id)
+
+    def get_document_facets(self) -> dict[str, list[str]]:
+        docs = self.list_documents()
+        orgs = sorted({d["organization"] for d in docs if d.get("organization")})
+        tags = sorted({t for d in docs for t in (d.get("control_tags") or []) if t})
+        return {"organizations": orgs, "control_tags": tags}
 
     def get_all_chunks(self) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
                 """
                 SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.locator, c.content,
-                       c.token_count, c.embedding_json, d.title AS doc_title, d.doc_type
+                       c.token_count, c.embedding_json, d.title AS doc_title, d.doc_type,
+                       d.organization, d.control_tags_json
                 FROM chunks c
                 JOIN documents d ON d.id = c.doc_id
                 ORDER BY c.doc_id, c.chunk_index
@@ -318,6 +419,7 @@ class Database:
                 """
                 SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.locator, c.content,
                        c.token_count, c.embedding_json, d.title AS doc_title, d.doc_type,
+                       d.organization, d.control_tags_json,
                        bm25(chunks_fts) AS raw_bm25
                 FROM chunks_fts
                 JOIN chunks c ON c.id = chunks_fts.chunk_id
@@ -383,6 +485,9 @@ class Database:
         payload_sha256: str = "",
         control_code: str,
         posture: str,
+        ai_proposed_posture: str = "",
+        human_override: bool = False,
+        action_required: str = "none_compliant",
         approved: bool,
         reviewer: str,
         note: str,
@@ -394,7 +499,10 @@ class Database:
             "checkpoint_id": checkpoint_id,
             "payload_sha256": payload_sha256,
             "control_code": control_code,
+            "ai_proposed_posture": ai_proposed_posture or posture,
             "posture": posture,
+            "human_override": 1 if human_override else 0,
+            "action_required": action_required or "none_compliant",
             "approved": 1 if approved else 0,
             "reviewer": reviewer,
             "note": note,
@@ -405,14 +513,20 @@ class Database:
             self._conn.execute(
                 """
                 INSERT INTO audit_decisions
-                    (id, thread_id, checkpoint_id, payload_sha256, control_code, posture,
+                    (id, thread_id, checkpoint_id, payload_sha256, control_code,
+                     ai_proposed_posture, posture, human_override, action_required,
                      approved, reviewer, note, citations_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 tuple(record.values()),
             )
             self._conn.commit()
-        return {**record, "approved": approved, "citations": citations}
+        return {
+            **record,
+            "human_override": human_override,
+            "approved": approved,
+            "citations": citations,
+        }
 
     def get_audit_decision_by_checkpoint(
         self, thread_id: str, checkpoint_id: str
@@ -432,6 +546,7 @@ class Database:
                 return None
             item = dict(row)
             item["approved"] = bool(item["approved"])
+            item["human_override"] = bool(item.get("human_override", 0))
             item["citations"] = json.loads(item.pop("citations_json"))
             return item
 
@@ -444,6 +559,7 @@ class Database:
             for r in rows:
                 item = dict(r)
                 item["approved"] = bool(item["approved"])
+                item["human_override"] = bool(item.get("human_override", 0))
                 item["citations"] = json.loads(item.pop("citations_json"))
                 out.append(item)
             return out
@@ -495,23 +611,73 @@ class Database:
             return self._decode_thread(row) if row else None
 
     def list_agent_threads(
-        self, *, status: str | None = None, limit: int = 50
+        self, *, status: str | None = None, include_eval: bool = False, limit: int = 50
     ) -> list[dict[str, Any]]:
         with self._lock:
-            if status:
+            if status and include_eval:
                 rows = self._conn.execute(
-                    """
-                    SELECT * FROM agent_threads
-                    WHERE status = ?
-                    ORDER BY updated_at DESC LIMIT ?
-                    """,
+                    "SELECT * FROM agent_threads WHERE status = ? "
+                    "ORDER BY updated_at DESC LIMIT ?",
                     (status, limit),
+                ).fetchall()
+            elif status:
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_threads WHERE status = ? AND thread_id NOT LIKE 'eval-%' "
+                    "ORDER BY updated_at DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            elif include_eval:
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_threads ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    "SELECT * FROM agent_threads ORDER BY updated_at DESC LIMIT ?", (limit,)
+                    "SELECT * FROM agent_threads WHERE thread_id NOT LIKE 'eval-%' "
+                    "ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
                 ).fetchall()
             return [self._decode_thread(r) for r in rows]
+
+    def dismiss_agent_thread(self, thread_id: str) -> bool:
+        """Mark an abandoned awaiting_approval thread & its trace as dismissed."""
+        now = utc_now()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE agent_threads
+                SET status = 'dismissed', interrupt_payload_json = NULL, updated_at = ?
+                WHERE thread_id = ? AND status = 'awaiting_approval'
+                """,
+                (now, thread_id),
+            )
+            self._conn.execute(
+                """
+                UPDATE traces SET status = 'dismissed'
+                WHERE thread_id = ? AND status = 'awaiting_approval'
+                """,
+                (thread_id,),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def dismiss_all_pending_threads(self) -> int:
+        """Dismiss all unreviewed awaiting_approval threads (never touches audit_decisions)."""
+        now = utc_now()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE agent_threads
+                SET status = 'dismissed', interrupt_payload_json = NULL, updated_at = ?
+                WHERE status = 'awaiting_approval'
+                """,
+                (now,),
+            )
+            self._conn.execute(
+                "UPDATE traces SET status = 'dismissed' WHERE status = 'awaiting_approval'"
+            )
+            self._conn.commit()
+            return int(cur.rowcount)
 
     @staticmethod
     def _decode_thread(row: sqlite3.Row) -> dict[str, Any]:

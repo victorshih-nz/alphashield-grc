@@ -19,6 +19,7 @@ data/
 *.db-shm
 storage_data/
 uploads/
+standards_library/
 pgdata/
 models/
 *.gguf

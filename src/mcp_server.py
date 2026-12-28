@@ -39,6 +39,14 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "enum": ["bm25", "dense", "hybrid_rrf", "hybrid_rerank"],
                     "default": "hybrid_rerank",
                 },
+                "organization": {
+                    "type": "string",
+                    "description": "Optional organisation scope (includes Public Standards).",
+                },
+                "control_tag": {
+                    "type": "string",
+                    "description": "Optional control tag filter (e.g. A.5.15, NIST-AI-RMF).",
+                },
             },
             "required": ["query"],
         },
@@ -85,7 +93,19 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     ),
                 },
                 "control_code": {"type": "string"},
+                "ai_proposed_posture": {"type": "string"},
                 "posture": {"type": "string"},
+                "human_override": {"type": "boolean"},
+                "action_required": {
+                    "type": "string",
+                    "enum": [
+                        "none_compliant",
+                        "supplement_evidence",
+                        "replace_stale_evidence",
+                        "remediate_conflict",
+                        "further_review",
+                    ],
+                },
                 "approved": {"type": "boolean"},
                 "reviewer": {"type": "string"},
                 "note": {"type": "string"},
@@ -245,7 +265,15 @@ class MCPServer:
             query = str(args["query"])
             top_k = max(1, min(15, int(args.get("top_k", 5))))
             mode = str(args.get("mode", "hybrid_rerank"))
-            return self.rag.search(query, mode=mode, top_k=top_k)
+            organization = str(args.get("organization") or "").strip() or None
+            control_tag = str(args.get("control_tag") or "").strip() or None
+            return self.rag.search(
+                query,
+                mode=mode,
+                top_k=top_k,
+                organization=organization,
+                control_tag=control_tag,
+            )
 
         if tool_name == "get_control_policy":
             code = str(args["control_code"])
@@ -258,7 +286,10 @@ class MCPServer:
                 checkpoint_id=str(args.get("checkpoint_id", "")),
                 payload_sha256=str(args.get("payload_sha256", "")),
                 control_code=str(args["control_code"]),
+                ai_proposed_posture=str(args.get("ai_proposed_posture") or args["posture"]),
                 posture=str(args["posture"]),
+                human_override=bool(args.get("human_override", False)),
+                action_required=str(args.get("action_required") or "none_compliant"),
                 approved=bool(args["approved"]),
                 reviewer=str(args["reviewer"]),
                 note=str(args.get("note", "")),

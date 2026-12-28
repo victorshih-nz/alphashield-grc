@@ -9,7 +9,9 @@ Redis backend), weak ETag + gzip for static assets, and fail-closed static allow
 from __future__ import annotations
 
 import asyncio
+import csv
 import gzip
+import io
 import json
 import logging
 import mimetypes
@@ -126,6 +128,8 @@ class AgentStreamRequest(BaseModel):
     require_approval: bool | None = Field(default=None)
     history: list[dict[str, str]] = Field(default_factory=list)
     control_code: str | None = Field(default=None, max_length=32)
+    organization: str | None = Field(default=None, max_length=128)
+    control_tag: str | None = Field(default=None, max_length=64)
 
 
 class AgentResumeRequest(BaseModel):
@@ -136,6 +140,8 @@ class AgentResumeRequest(BaseModel):
     role: str = Field(default="auditor", max_length=32)
     expected_checkpoint_id: str | None = Field(default=None, max_length=128)
     expected_payload_sha256: str | None = Field(default=None, max_length=128)
+    final_posture_override: str | None = Field(default=None, max_length=64)
+    action_required: str | None = Field(default=None, max_length=64)
 
 
 class EvalRunRequest(BaseModel):
@@ -155,6 +161,13 @@ class RagSearchRequest(BaseModel):
     mode: str = Field(default="hybrid_rerank")
     top_k: int = Field(default=5, ge=1, le=20)
     compare_all: bool = Field(default=False)
+    organization: str | None = Field(default=None, max_length=128)
+    control_tag: str | None = Field(default=None, max_length=64)
+
+
+class DocumentMetadataUpdateRequest(BaseModel):
+    organization: str | None = Field(default=None, max_length=128)
+    control_tags: list[str] | str | None = Field(default=None)
 
 
 # ---------------------------------------------------------------------------
@@ -294,6 +307,8 @@ def create_app(
                         history=payload.history,
                         require_approval=payload.require_approval,
                         control_code=payload.control_code,
+                        organization=payload.organization,
+                        control_tag=payload.control_tag,
                     )
                 except Exception as exc:
                     yield _sse_frame({"type": "error", "code": "AGENT_ERROR", "message": str(exc)})
@@ -391,6 +406,8 @@ def create_app(
                 role=payload.role,
                 expected_checkpoint_id=payload.expected_checkpoint_id,
                 expected_payload_sha256=payload.expected_payload_sha256,
+                final_posture_override=payload.final_posture_override,
+                action_required=payload.action_required,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -407,21 +424,110 @@ def create_app(
         return res
 
     @app.get("/api/agent/threads")
-    def list_agent_threads(limit: int = 30) -> dict[str, Any]:
-        items = db.list_agent_threads(limit=max(1, min(100, limit)))
+    def list_agent_threads(limit: int = 30, include_eval: bool = False) -> dict[str, Any]:
+        items = db.list_agent_threads(
+            include_eval=include_eval, limit=max(1, min(100, limit))
+        )
         return {"items": items, "total": len(items)}
 
+    @app.post("/api/agent/threads/dismiss-pending")
+    def dismiss_all_pending_threads() -> dict[str, Any]:
+        count = db.dismiss_all_pending_threads()
+        return {"dismissed": count}
+
+    @app.post("/api/agent/threads/{thread_id}/dismiss")
+    def dismiss_agent_thread(thread_id: str) -> dict[str, Any]:
+        ok = db.dismiss_agent_thread(thread_id)
+        return {"thread_id": thread_id, "dismissed": ok}
+
     @app.get("/api/audit/decisions")
-    def list_audit_decisions(limit: int = 30) -> dict[str, Any]:
-        items = db.list_audit_decisions(limit=max(1, min(100, limit)))
+    def list_audit_decisions(limit: int = 50) -> dict[str, Any]:
+        items = db.list_audit_decisions(limit=max(1, min(200, limit)))
         return {"items": items, "total": len(items)}
+
+    @app.get("/api/audit/decisions/export.csv")
+    def export_audit_decisions_csv(limit: int = 500) -> Response:
+        items = db.list_audit_decisions(limit=max(1, min(1000, limit)))
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "decision_id",
+                "created_at",
+                "control_code",
+                "ai_proposed_posture",
+                "final_posture",
+                "human_override",
+                "action_required",
+                "approved",
+                "reviewer",
+                "note",
+                "citations",
+                "thread_id",
+                "checkpoint_id",
+                "payload_sha256",
+            ]
+        )
+        for d in items:
+            cites = "; ".join(
+                f"{c.get('chunk_id', '')} ({c.get('locator', '')})"
+                for c in (d.get("citations") or [])
+            )
+            writer.writerow(
+                [
+                    d.get("id", ""),
+                    d.get("created_at", ""),
+                    d.get("control_code", ""),
+                    d.get("ai_proposed_posture") or d.get("posture", ""),
+                    d.get("posture", ""),
+                    "YES" if d.get("human_override") else "NO",
+                    d.get("action_required", "none_compliant"),
+                    "YES" if d.get("approved") else "NO",
+                    d.get("reviewer", ""),
+                    d.get("note", ""),
+                    cites,
+                    d.get("thread_id", ""),
+                    d.get("checkpoint_id", ""),
+                    d.get("payload_sha256", ""),
+                ]
+            )
+        return Response(
+            content=buf.getvalue().encode("utf-8-sig"),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": 'attachment; filename="alphashield_compliance_checklist.csv"'
+            },
+        )
 
     # --- Documents & RAG / Rerank Lab ----------------------------------------
 
     @app.get("/api/documents")
     def list_documents() -> dict[str, Any]:
         items = db.list_documents()
-        return {"items": items, "total": len(items)}
+        facets = db.get_document_facets()
+        return {"items": items, "total": len(items), **facets}
+
+    @app.get("/api/documents/facets")
+    def get_document_facets() -> dict[str, list[str]]:
+        return db.get_document_facets()
+
+    @app.patch("/api/documents/{doc_id}/metadata")
+    def update_document_metadata(
+        doc_id: str, payload: DocumentMetadataUpdateRequest
+    ) -> dict[str, Any]:
+        from src.rag import parse_control_tags
+
+        tags = (
+            parse_control_tags(payload.control_tags)
+            if payload.control_tags is not None
+            else None
+        )
+        updated = db.update_document_metadata(
+            doc_id, organization=payload.organization, control_tags=tags
+        )
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
+        return {"document": updated}
 
     @app.get("/api/documents/{doc_id}/chunks")
     def list_document_chunks(doc_id: str) -> dict[str, Any]:
@@ -455,6 +561,8 @@ def create_app(
         chunk_overlap = 80
         chunk_strategy = rag.default_chunk_strategy
         doc_type = "evidence"
+        organization = ""
+        control_tags: str | list[str] | None = None
         title = ""
         filename = "uploaded.md"
         raw_bytes: bytes | None = None
@@ -464,6 +572,9 @@ def create_app(
             form = await request.form()
             title = str(form.get("title") or "").strip()
             doc_type = str(form.get("doc_type") or "evidence").strip() or "evidence"
+            organization = str(form.get("organization") or "").strip()
+            raw_ct = form.get("control_tags")
+            control_tags = str(raw_ct).strip() if raw_ct else None
             chunk_size = max(120, min(2000, int(form.get("chunk_size") or 450)))
             chunk_overlap = max(0, min(400, int(form.get("chunk_overlap") or 80)))
             chunk_strategy = str(form.get("chunk_strategy") or rag.default_chunk_strategy).strip()
@@ -483,6 +594,8 @@ def create_app(
             title = str(body.get("title") or "").strip()
             filename = str(body.get("filename") or "uploaded.md").strip()
             doc_type = str(body.get("doc_type") or "evidence").strip() or "evidence"
+            organization = str(body.get("organization") or "").strip()
+            control_tags = body.get("control_tags")
             chunk_size = max(120, min(2000, int(body.get("chunk_size") or 450)))
             chunk_overlap = max(0, min(400, int(body.get("chunk_overlap") or 80)))
             chunk_strategy = str(body.get("chunk_strategy") or rag.default_chunk_strategy).strip()
@@ -509,14 +622,35 @@ def create_app(
                 filename=filename,
                 content_bytes=content_bytes,
                 doc_type=doc_type,
+                organization=organization,
+                control_tags=control_tags,
                 chunk_size=chunk_size,
                 chunk_overlap=chunk_overlap,
                 chunk_strategy=chunk_strategy,
+                skip_if_duplicate=True,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        return {"document": doc, "chunks_created": doc["chunk_count"]}
+        is_dup = bool(doc.get("duplicate"))
+        if is_dup:
+            return JSONResponse(
+                status_code=status.HTTP_200_OK,
+                content={
+                    "document": doc,
+                    "chunks_created": 0,
+                    "duplicate": True,
+                    "message": (
+                        f"Duplicate file detected (identical SHA-256: {doc['sha256'][:12]}). "
+                        f"Skipped re-indexing; already stored as '{doc['id']}' ({doc['title']})."
+                    ),
+                },
+            )
+        return {
+            "document": doc,
+            "chunks_created": doc["chunk_count"],
+            "duplicate": False,
+        }
 
     @app.post("/api/rag/reindex")
     async def rag_reindex(payload: RagReindexRequest) -> dict[str, Any]:
@@ -542,6 +676,8 @@ def create_app(
             mode=payload.mode,
             top_k=payload.top_k,
             compare_all=payload.compare_all,
+            organization=payload.organization,
+            control_tag=payload.control_tag,
         )
 
     # --- Golden 25-Case Eval & Bad Cases -------------------------------------

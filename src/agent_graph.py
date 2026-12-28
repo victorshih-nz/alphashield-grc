@@ -45,6 +45,42 @@ _TOPIC_CONTROL_HINTS: tuple[tuple[tuple[str, ...], str], ...] = (
 )
 
 
+VALID_FINAL_POSTURES = frozenset(
+    {
+        "green",
+        "design_adequate",
+        "evidence_stale",
+        "insufficient_evidence",
+        "ineffective",
+        "review_required",
+        "out_of_scope",
+    }
+)
+VALID_ACTIONS = frozenset(
+    {
+        "none_compliant",
+        "supplement_evidence",
+        "replace_stale_evidence",
+        "remediate_conflict",
+        "further_review",
+    }
+)
+
+
+def default_action_for_posture(posture: str) -> str:
+    """Suggest the standard ISO audit follow-up action from the final posture."""
+    mapping = {
+        "green": "none_compliant",
+        "design_adequate": "none_compliant",
+        "evidence_stale": "replace_stale_evidence",
+        "insufficient_evidence": "supplement_evidence",
+        "ineffective": "remediate_conflict",
+        "review_required": "further_review",
+        "out_of_scope": "further_review",
+    }
+    return mapping.get(posture, "further_review")
+
+
 def posture_to_dashboard_color(posture: str, *, human_approved: bool = False) -> str:
     """Map semantic assessment posture to dashboard color (LLM alone NEVER yields green)."""
     if posture == "green" and human_approved:
@@ -80,6 +116,8 @@ class AuditState(TypedDict):
     history: list[dict[str, str]]
     require_approval: bool | None
     control_code: str | None
+    organization: str | None
+    control_tag: str | None
     intent: str
     step_count: int
     max_steps: int
@@ -211,9 +249,18 @@ class AuditAgentRuntime:
         top_k = 6 if retry_count > 0 else 5
 
         mcp_calls = list(state["mcp_calls"])
+        search_args: dict[str, Any] = {
+            "query": search_query,
+            "top_k": top_k,
+            "mode": "hybrid_rerank",
+        }
+        if state.get("organization"):
+            search_args["organization"] = state["organization"]
+        if state.get("control_tag"):
+            search_args["control_tag"] = state["control_tag"]
         search_resp = self.mcp.call_tool(
             "search_evidence",
-            {"query": search_query, "top_k": top_k, "mode": "hybrid_rerank"},
+            search_args,
             role=state["role"],
         )
         search_data = search_resp.get("result", {}).get("structuredContent", {})
@@ -472,14 +519,31 @@ class AuditAgentRuntime:
         caller_role = str(decision.get("role") or state["role"])
         checkpoint_id = str(decision.get("checkpoint_id") or "")
         control_code = state.get("control_code") or "GENERAL"
+        ai_proposed = state["proposed_posture"]
+        raw_override = str(decision.get("final_posture_override") or "").strip().lower()
+        raw_action = str(decision.get("action_required") or "").strip().lower()
         mcp_calls = list(state["mcp_calls"])
 
         if approved:
-            final_posture = (
+            if raw_override and raw_override in VALID_FINAL_POSTURES:
+                final_posture = raw_override
+            else:
+                final_posture = (
+                    "green"
+                    if ai_proposed == "design_adequate"
+                    and not state["prompt_injection_detected"]
+                    else ai_proposed
+                )
+            expected_default = (
                 "green"
-                if state["proposed_posture"] == "design_adequate"
-                and not state["prompt_injection_detected"]
-                else state["proposed_posture"]
+                if ai_proposed == "design_adequate" and not state["prompt_injection_detected"]
+                else ai_proposed
+            )
+            human_override = bool(raw_override and final_posture != expected_default)
+            action_required = (
+                raw_action
+                if raw_action in VALID_ACTIONS
+                else default_action_for_posture(final_posture)
             )
             rpc_resp = self.mcp.call_tool(
                 "record_audit_decision",
@@ -488,7 +552,10 @@ class AuditAgentRuntime:
                     "checkpoint_id": checkpoint_id,
                     "payload_sha256": payload_sha256,
                     "control_code": control_code,
+                    "ai_proposed_posture": ai_proposed,
                     "posture": final_posture,
+                    "human_override": human_override,
+                    "action_required": action_required,
                     "approved": True,
                     "reviewer": reviewer,
                     "note": note,
@@ -507,7 +574,7 @@ class AuditAgentRuntime:
                         "error": err,
                     }
                 )
-                status, final_posture_out = "permission_denied", state["proposed_posture"]
+                status, final_posture_out = "permission_denied", ai_proposed
                 answer = (
                     f"RBAC Enforcement Blocked Recording ({err['data']['reason']}): "
                     f"{err['message']}"
@@ -522,32 +589,44 @@ class AuditAgentRuntime:
                         "decision_id": dec["id"],
                         "checkpoint_id": checkpoint_id,
                         "payload_sha256": payload_sha256,
+                        "human_override": human_override,
+                        "action_required": action_required,
                     }
                 )
                 status, final_posture_out = "approved_recorded", final_posture
+                override_note = (
+                    f" [Auditor Override from `{ai_proposed}`]" if human_override else ""
+                )
                 answer = (
                     f"Human Audit Decision Recorded by {reviewer} (`{final_posture}` for "
-                    f"{control_code}). Checkpoint: `{checkpoint_id[:16]}` · "
-                    f"SHA-256: `{payload_sha256[:12]}`. "
+                    f"{control_code}){override_note}. Action: `{action_required}` · "
+                    f"Checkpoint: `{checkpoint_id[:16]}` · SHA-256: `{payload_sha256[:12]}`. "
                     f"Note: {note or 'Verified against grounded evidence.'}\n\n"
                     f"{state['candidate_answer']}"
                 )
         else:
+            action_required = (
+                raw_action if raw_action in VALID_ACTIONS else "further_review"
+            )
             self.db.insert_audit_decision(
                 thread_id=state["thread_id"],
                 checkpoint_id=checkpoint_id,
                 payload_sha256=payload_sha256,
                 control_code=control_code,
-                posture=state["proposed_posture"],
+                ai_proposed_posture=ai_proposed,
+                posture=ai_proposed,
+                human_override=False,
+                action_required=action_required,
                 approved=False,
                 reviewer=reviewer,
                 note=note or "Rejected during human-in-the-loop review.",
                 citations=state["citations"],
             )
-            status, final_posture_out = "rejected", state["proposed_posture"]
+            status, final_posture_out = "rejected", ai_proposed
             answer = (
                 f"Audit Approval Rejected by {reviewer} for {control_code}. "
-                f"Posture remains `{state['proposed_posture']}`. Reason: {note or 'Not approved.'}"
+                f"Posture remains `{ai_proposed}` · Action: `{action_required}`. "
+                f"Reason: {note or 'Not approved.'}"
             )
 
         latency = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -598,6 +677,8 @@ class AuditAgentRuntime:
         history: list[dict[str, str]] | None = None,
         require_approval: bool | None = None,
         control_code: str | None = None,
+        organization: str | None = None,
+        control_tag: str | None = None,
         force_ungrounded_test: bool = False,
     ) -> dict[str, Any]:
         """Run one audit turn through LangGraph, returning final answer or HITL interrupt state."""
@@ -617,6 +698,8 @@ class AuditAgentRuntime:
             "history": list(history or []),
             "require_approval": require_approval,
             "control_code": control_code,
+            "organization": organization,
+            "control_tag": control_tag,
             "intent": "qa_only",
             "step_count": 0,
             "max_steps": self.settings.max_agent_steps,
@@ -656,6 +739,8 @@ class AuditAgentRuntime:
         role: str = "auditor",
         expected_checkpoint_id: str | None = None,
         expected_payload_sha256: str | None = None,
+        final_posture_override: str | None = None,
+        action_required: str | None = None,
     ) -> dict[str, Any]:
         """Resume a SqliteSaver-checkpointed interrupted thread with drift protection."""
         t0 = time.perf_counter()
@@ -703,6 +788,8 @@ class AuditAgentRuntime:
             "note": note,
             "role": role,
             "checkpoint_id": frozen_checkpoint_id,
+            "final_posture_override": final_posture_override,
+            "action_required": action_required,
         }
         self.graph.invoke(Command(resume=resume_payload), config=config)
         return self._finalize_response(thread_id, trace_id, t0)

@@ -96,6 +96,61 @@ _IDENTIFIER_RE = re.compile(
 _TOKEN_RE = re.compile(r"[a-z0-9]+(?:[.-][a-z0-9]+)*", re.I)
 
 
+_CONTROL_TAG_EXTRACT_RE = re.compile(
+    r"\b(A\.\d+\.\d+|NZ-(?:TAX|GST)-\d+|PR\.[A-Z]{2}-\d+|GV\.[A-Z]{2}-\d+|"
+    r"NIST[- ]CSF|NIST[- ]AI[- ]RMF|NZISM|NZ[- ]NCSC|ISO[- ]?27001|ISO[- ]?42001)\b",
+    re.I,
+)
+
+
+def parse_control_tags(raw: str | list[str] | None, *, fallback_text: str = "") -> list[str]:
+    """Normalize explicit control tags or auto-extract standard/clause tags from text."""
+    items: list[str] = []
+    if isinstance(raw, list):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+    elif isinstance(raw, str) and raw.strip():
+        items = [part.strip() for part in re.split(r"[,;\n]+", raw) if part.strip()]
+    elif fallback_text:
+        items = [m.group(1) for m in _CONTROL_TAG_EXTRACT_RE.finditer(fallback_text[:4000])]
+
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for tag in items:
+        clean = re.sub(r"\s+", "-", tag.strip().upper())
+        if clean and clean not in seen:
+            seen.add(clean)
+            normalized.append(clean)
+    return normalized[:12]
+
+
+def _matches_metadata_filters(
+    row: dict[str, Any],
+    *,
+    organization: str | None = None,
+    control_tag: str | None = None,
+) -> bool:
+    """Apply explicit Organization (+ shared Public Standard) and Control Tag filters."""
+    if organization and organization.strip():
+        want_org = organization.strip().lower()
+        row_org = str(row.get("organization") or "").strip().lower()
+        if row_org not in {want_org, "public standard", "shared standard"}:
+            return False
+
+    if control_tag and control_tag.strip():
+        want_tag = re.sub(r"\s+", "-", control_tag.strip().upper())
+        raw_tags = row.get("control_tags_json")
+        if isinstance(raw_tags, str):
+            try:
+                tags = [str(t).upper() for t in json.loads(raw_tags or "[]")]
+            except Exception:
+                tags = []
+        else:
+            tags = [str(t).upper() for t in (row.get("control_tags") or [])]
+        if want_tag not in tags:
+            return False
+    return True
+
+
 def validate_safe_filename(filename: str) -> str:
     """Reject path traversal or unsafe characters in uploaded filenames."""
     clean = filename.strip()
@@ -583,14 +638,32 @@ class RAGEngine:
         filename: str,
         content_bytes: bytes,
         doc_type: str = "policy",
+        organization: str = "",
+        control_tags: str | list[str] | None = None,
         chunk_size: int = 450,
         chunk_overlap: int = 80,
         chunk_strategy: str | None = None,
         semantic_threshold: float = 0.45,
+        skip_if_duplicate: bool = True,
     ) -> dict[str, Any]:
         """Parse, dynamically chunk, embed, and index a document into SQLite + FTS5."""
-        sha256, sections = parse_document_bytes(filename, content_bytes)
+        safe_name = validate_safe_filename(filename)
+        sha256 = hashlib.sha256(content_bytes).hexdigest()
+        if skip_if_duplicate:
+            existing = self.db.get_document_by_sha256(sha256)
+            if existing is not None and existing["id"] != doc_id:
+                return {
+                    **existing,
+                    "duplicate": True,
+                    "skipped": True,
+                    "embedding_model": self.active_embedding_model,
+                    "embedding_dim": self.embedding_dim,
+                    "chunk_strategy": chunk_strategy or self.default_chunk_strategy,
+                }
+
+        sha256, sections = parse_document_bytes(safe_name, content_bytes)
         strat = chunk_strategy or self.default_chunk_strategy
+
         def _embed_doc_chunks(texts: list[str]) -> list[list[float]]:
             if self.embedding_provider == "ollama" and "nomic" in self.ollama_embed_model.lower():
                 return self.embed_batch([f"search_document: {title}: {t}" for t in texts])
@@ -606,11 +679,21 @@ class RAGEngine:
             embed_batch_fn=_embed_doc_chunks,
         )
         total_chars = sum(len(text) for _, text in sections)
+        sample_head = f"{title}\n" + "\n".join(text[:800] for _, text in sections[:2])
+        resolved_tags = parse_control_tags(control_tags, fallback_text=sample_head)
+        resolved_org = organization.strip()
+        if not resolved_org:
+            if doc_id.startswith("FIN-"):
+                resolved_org = "Aotearoa FinPay"
+            elif any(k in title.lower() for k in ("nist", "ncsc", "psr", "nzism")):
+                resolved_org = "Public Standard"
         doc_meta = {
             "id": doc_id,
             "title": title,
-            "filename": validate_safe_filename(filename),
+            "filename": safe_name,
             "doc_type": doc_type,
+            "organization": resolved_org,
+            "control_tags": resolved_tags,
             "sha256": sha256,
             "char_count": total_chars,
             "chunk_count": len(chunks),
@@ -631,36 +714,75 @@ class RAGEngine:
         mode: str = "hybrid_rerank",
         top_k: int = 5,
         compare_all: bool = False,
+        organization: str | None = None,
+        control_tag: str | None = None,
     ) -> dict[str, Any]:
         """Run retrieval in one mode or side-by-side across all 4 ablation modes."""
         if compare_all:
             modes = ("bm25", "dense", "hybrid_rrf", "hybrid_rerank")
-            comparison = {m: self._search_single(query, mode=m, top_k=top_k) for m in modes}
+            comparison = {
+                m: self._search_single(
+                    query,
+                    mode=m,
+                    top_k=top_k,
+                    organization=organization,
+                    control_tag=control_tag,
+                )
+                for m in modes
+            }
             return {
                 "query": query,
                 "mode": mode,
                 "top_k": top_k,
+                "organization": organization,
+                "control_tag": control_tag,
                 "hits": comparison[mode]["hits"],
                 "latency_ms": comparison[mode]["latency_ms"],
                 "comparison": comparison,
             }
-        return self._search_single(query, mode=mode, top_k=top_k)
+        return self._search_single(
+            query,
+            mode=mode,
+            top_k=top_k,
+            organization=organization,
+            control_tag=control_tag,
+        )
 
-    def _search_single(self, query: str, *, mode: str, top_k: int) -> dict[str, Any]:
+    def _search_single(
+        self,
+        query: str,
+        *,
+        mode: str,
+        top_k: int,
+        organization: str | None = None,
+        control_tag: str | None = None,
+    ) -> dict[str, Any]:
         t0 = time.perf_counter()
         pool_size = max(top_k * 3, 12)
 
         if mode == "bm25":
-            hits = self._search_bm25(query, limit=pool_size)[:top_k]
+            hits = self._search_bm25(
+                query, limit=pool_size, organization=organization, control_tag=control_tag
+            )[:top_k]
         elif mode == "dense":
-            hits = self._search_dense(query, limit=pool_size)[:top_k]
+            hits = self._search_dense(
+                query, limit=pool_size, organization=organization, control_tag=control_tag
+            )[:top_k]
         elif mode == "hybrid_rrf":
-            bm25_hits = self._search_bm25(query, limit=pool_size)
-            dense_hits = self._search_dense(query, limit=pool_size)
+            bm25_hits = self._search_bm25(
+                query, limit=pool_size, organization=organization, control_tag=control_tag
+            )
+            dense_hits = self._search_dense(
+                query, limit=pool_size, organization=organization, control_tag=control_tag
+            )
             hits = self._fuse_rrf(bm25_hits, dense_hits)[:top_k]
         elif mode == "hybrid_rerank":
-            bm25_hits = self._search_bm25(query, limit=pool_size)
-            dense_hits = self._search_dense(query, limit=pool_size)
+            bm25_hits = self._search_bm25(
+                query, limit=pool_size, organization=organization, control_tag=control_tag
+            )
+            dense_hits = self._search_dense(
+                query, limit=pool_size, organization=organization, control_tag=control_tag
+            )
             rrf_candidates = self._fuse_rrf(bm25_hits, dense_hits)[:pool_size]
             hits = self.rerank(query, rrf_candidates)[:top_k]
         else:
@@ -671,13 +793,27 @@ class RAGEngine:
             "query": query,
             "mode": mode,
             "top_k": top_k,
+            "organization": organization,
+            "control_tag": control_tag,
             "latency_ms": latency_ms,
             "hits": hits,
         }
 
-    def _search_bm25(self, query: str, *, limit: int) -> list[dict[str, Any]]:
+    def _search_bm25(
+        self,
+        query: str,
+        *,
+        limit: int,
+        organization: str | None = None,
+        control_tag: str | None = None,
+    ) -> list[dict[str, Any]]:
         fts_query = build_safe_fts_query(query)
-        rows = self.db.search_fts(fts_query, limit=limit)
+        fetch_limit = limit * 5 if (organization or control_tag) else limit
+        rows = [
+            r
+            for r in self.db.search_fts(fts_query, limit=fetch_limit)
+            if _matches_metadata_filters(r, organization=organization, control_tag=control_tag)
+        ][:limit]
         hits: list[dict[str, Any]] = []
         for idx, row in enumerate(rows, start=1):
             # SQLite bm25() is negative (more negative = better); invert to positive score.
@@ -688,6 +824,7 @@ class RAGEngine:
                     "doc_id": row["doc_id"],
                     "doc_title": row["doc_title"],
                     "doc_type": row["doc_type"],
+                    "organization": row.get("organization", ""),
                     "locator": row["locator"],
                     "content": row["content"],
                     "token_count": int(row["token_count"]),
@@ -703,10 +840,21 @@ class RAGEngine:
             )
         return hits
 
-    def _search_dense(self, query: str, *, limit: int) -> list[dict[str, Any]]:
+    def _search_dense(
+        self,
+        query: str,
+        *,
+        limit: int,
+        organization: str | None = None,
+        control_tag: str | None = None,
+    ) -> list[dict[str, Any]]:
         q_vec = np.array(self.embed_query(query), dtype=np.float32)
         q_norm = float(np.linalg.norm(q_vec))
-        all_chunks = self.db.get_all_chunks()
+        all_chunks = [
+            r
+            for r in self.db.get_all_chunks()
+            if _matches_metadata_filters(r, organization=organization, control_tag=control_tag)
+        ]
         # Transformer embeddings (e.g. nomic-embed-text) have higher cosine baseline than
         # sparse hash vectors; a higher floor prevents unrelated out-of-scope bleed.
         min_sim = 0.50 if self.embedding_provider == "ollama" else 0.05
@@ -735,6 +883,7 @@ class RAGEngine:
                     "doc_id": row["doc_id"],
                     "doc_title": row["doc_title"],
                     "doc_type": row["doc_type"],
+                    "organization": row.get("organization", ""),
                     "locator": row["locator"],
                     "content": row["content"],
                     "token_count": int(row["token_count"]),

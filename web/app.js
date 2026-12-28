@@ -796,6 +796,26 @@ function renderMcpLog() {
     .join("");
 }
 
+function defaultActionForPosture(posture) {
+  const p = String(posture || "").toLowerCase().trim();
+  if (p === "green" || p === "design_adequate") return "none_compliant";
+  if (p === "evidence_stale") return "replace_stale_evidence";
+  if (p === "insufficient_evidence") return "supplement_evidence";
+  if (p === "ineffective") return "remediate_conflict";
+  return "further_review";
+}
+
+function formatActionLabel(action) {
+  const map = {
+    none_compliant: "Compliant (No Action)",
+    supplement_evidence: "Supplement Evidence",
+    replace_stale_evidence: "Replace Stale Evidence",
+    remediate_conflict: "Remediate Conflict (CAPA)",
+    further_review: "Further Review",
+  };
+  return map[action] || action || "—";
+}
+
 function renderInterruptCard(rawPayload) {
   const card = $("hitl-card");
   if (!rawPayload) {
@@ -847,6 +867,10 @@ function renderInterruptCard(rawPayload) {
     shaEl.textContent = payloadSha256 ? payloadSha256.slice(0, 16) : "—";
     shaEl.title = payloadSha256 || "";
   }
+  const overrideSel = $("hitl-posture-override");
+  if (overrideSel) overrideSel.value = "";
+  const actionSel = $("hitl-action-required");
+  if (actionSel) actionSel.value = defaultActionForPosture(posture);
   $("hitl-rbac-warning").hidden = state.role !== "read_only";
   $("hitl-summary").innerHTML = renderMarkdownSafe(summary);
 
@@ -887,6 +911,10 @@ async function resumeInterrupt(approved) {
   const note =
     $("hitl-note").value.trim() ||
     (approved ? "Approved after grounded evidence verification." : "Rejected pending additional evidence.");
+  const finalPostureOverride =
+    ($("hitl-posture-override") && $("hitl-posture-override").value) || null;
+  const actionRequired =
+    ($("hitl-action-required") && $("hitl-action-required").value) || null;
 
   approveBtn.disabled = true;
   rejectBtn.disabled = true;
@@ -904,6 +932,8 @@ async function resumeInterrupt(approved) {
         role: state.role,
         expected_checkpoint_id: pending.checkpoint_id || null,
         expected_payload_sha256: pending.payload_sha256 || null,
+        final_posture_override: finalPostureOverride,
+        action_required: actionRequired,
       }),
     });
 
@@ -1027,6 +1057,15 @@ async function runAgentStream(event) {
     state.agent.abortController.abort();
   }
 
+  // If the current thread is already paused at HITL (or came from an eval run),
+  // automatically mint a fresh thread_id so new questions never collide with pending gates.
+  if (state.agent.pendingInterrupt || String(state.agent.threadId || "").startsWith("eval-")) {
+    state.agent.threadId = createThreadId();
+    state.agent.history = [];
+    state.agent.turns = [];
+    renderAgentHistory();
+  }
+
   const requireApproval = $("agent-require-approval").checked;
   const controller = new AbortController();
 
@@ -1070,6 +1109,8 @@ async function runAgentStream(event) {
         role: state.role,
         require_approval: requireApproval,
         history: state.agent.history,
+        organization: ($("agent-org-filter") && $("agent-org-filter").value) || null,
+        control_tag: ($("agent-tag-filter") && $("agent-tag-filter").value) || null,
       }),
       signal: controller.signal,
     });
@@ -1507,6 +1548,8 @@ async function runRagSearch(event) {
   const mode = $("rag-mode").value;
   const topK = Number($("rag-topk").value) || 5;
   const compareAll = $("rag-compare-all").checked;
+  const organization = ($("rag-org-filter") && $("rag-org-filter").value) || null;
+  const control_tag = ($("rag-tag-filter") && $("rag-tag-filter").value) || null;
   const btn = $("btn-rag-search");
   btn.disabled = true;
   btn.textContent = "Searching…";
@@ -1515,7 +1558,14 @@ async function runRagSearch(event) {
     const res = await apiFetch("/api/rag/search", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ query, mode, top_k: topK, compare_all: compareAll }),
+      body: JSON.stringify({
+        query,
+        mode,
+        top_k: topK,
+        compare_all: compareAll,
+        organization,
+        control_tag,
+      }),
     });
     state.rag.lastResult = res;
     renderRagResults(res, mode);
@@ -1641,6 +1691,31 @@ function renderRagResults(res, primaryMode) {
     .join("");
 }
 
+async function loadDocumentFacets() {
+  try {
+    const data = await apiFetch("/api/documents/facets");
+    const orgs = (data && data.organizations) || [];
+    const tags = (data && data.control_tags) || [];
+
+    const populate = (id, values, emptyLabel) => {
+      const sel = $(id);
+      if (!sel) return;
+      const prev = sel.value;
+      sel.innerHTML =
+        `<option value="">${escapeHtml(emptyLabel)}</option>` +
+        values.map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join("");
+      if (values.includes(prev)) sel.value = prev;
+    };
+
+    populate("agent-org-filter", orgs, "Org: All");
+    populate("agent-tag-filter", tags, "Control: All");
+    populate("rag-org-filter", orgs, "All Organizations");
+    populate("rag-tag-filter", tags, "All Controls");
+  } catch {
+    // Ignore facet load error if offline.
+  }
+}
+
 async function loadDocuments() {
   try {
     const data = await apiFetch("/api/documents");
@@ -1648,6 +1723,7 @@ async function loadDocuments() {
     state.rag.documents = docs;
     $("vault-doc-count").textContent = `${docs.length} doc${docs.length === 1 ? "" : "s"}`;
     renderDocumentList();
+    loadDocumentFacets();
   } catch (err) {
     $("vault-doc-list").innerHTML = `<div class="empty-compact">Failed to load documents: ${escapeHtml(err.message)}</div>`;
   }
@@ -1665,11 +1741,20 @@ function renderDocumentList() {
     .map((doc) => {
       const docId = doc.id || doc.doc_id;
       const isActive = docId === state.rag.selectedDocId;
+      const orgPill = doc.organization
+        ? `<span class="pill pill-blue">${escapeHtml(doc.organization)}</span>`
+        : "";
+      const tagPills = (doc.control_tags || [])
+        .slice(0, 3)
+        .map((t) => `<span class="pill pill-violet mono">${escapeHtml(t)}</span>`)
+        .join("");
       return `
         <button type="button" class="doc-item${isActive ? " is-active" : ""}" data-doc-id="${escapeHtml(docId)}">
           <div class="doc-item-title">${escapeHtml(doc.title || doc.filename || docId)}</div>
           <div class="doc-item-meta">
             <span class="pill pill-grey">${escapeHtml(doc.doc_type || "doc")}</span>
+            ${orgPill}
+            ${tagPills}
             <span class="mono">${escapeHtml(doc.chunk_count ?? 0)} chunks</span>
           </div>
         </button>`;
@@ -1732,6 +1817,8 @@ async function submitDocumentUpload(event) {
   const btn = $("btn-upload-doc");
   const title = $("upload-title").value.trim();
   const docType = $("upload-doc-type").value;
+  const organization = ($("upload-org") && $("upload-org").value.trim()) || "";
+  const controlTags = ($("upload-control-tags") && $("upload-control-tags").value.trim()) || "";
   const chunkSize = Number($("upload-chunk-size").value) || 450;
   const chunkOverlap = Number($("upload-chunk-overlap").value) || 80;
   const chunkStrategy = ($("upload-chunk-strategy") && $("upload-chunk-strategy").value) || "sentence";
@@ -1761,6 +1848,8 @@ async function submitDocumentUpload(event) {
   }
 
   formData.append("doc_type", docType);
+  if (organization) formData.append("organization", organization);
+  if (controlTags) formData.append("control_tags", controlTags);
   formData.append("chunk_size", String(chunkSize));
   formData.append("chunk_overlap", String(chunkOverlap));
   formData.append("chunk_strategy", chunkStrategy);
@@ -1777,17 +1866,26 @@ async function submitDocumentUpload(event) {
     const doc = res.document || res;
     const docId = doc.id || doc.doc_id || "indexed";
     const chunksCount = doc.chunk_count ?? res.chunk_count ?? "?";
+    const isDuplicate = Boolean(res.duplicate || doc.duplicate);
 
-    statusEl.className = "upload-status alert-success";
-    statusEl.innerHTML = `<strong>Indexed successfully:</strong> ${escapeHtml(doc.title || docId)} (<span class="mono">${escapeHtml(docId)}</span> · ${escapeHtml(chunksCount)} chunks).`;
-    statusEl.hidden = false;
+    if (isDuplicate) {
+      const shaShort = doc.sha256 ? String(doc.sha256).slice(0, 12) : "";
+      statusEl.className = "upload-status alert-warn";
+      statusEl.innerHTML = `<strong>Duplicate skipped (防呆):</strong> Identical file already indexed as ${escapeHtml(doc.title || docId)} (<span class="mono">${escapeHtml(docId)}</span>${shaShort ? ` · SHA-256 ${escapeHtml(shaShort)}` : ""} · ${escapeHtml(chunksCount)} chunks).`;
+      statusEl.hidden = false;
+      showToast(`Duplicate file skipped — already indexed as ${docId}.`, "warn");
+    } else {
+      statusEl.className = "upload-status alert-success";
+      statusEl.innerHTML = `<strong>Indexed successfully:</strong> ${escapeHtml(doc.title || docId)} (<span class="mono">${escapeHtml(docId)}</span> · ${escapeHtml(chunksCount)} chunks).`;
+      statusEl.hidden = false;
+      showToast(`Document indexed (${chunksCount} chunks).`, "success");
+    }
 
     state.rag.selectedFile = null;
     $("upload-file").value = "";
     $("upload-file-label").textContent = "or click to browse local evidence files";
     $("upload-paste-text").value = "";
 
-    showToast(`Document indexed (${chunksCount} chunks).`, "success");
     await loadDocuments();
     if (docId && docId !== "indexed") {
       loadDocumentChunks(docId);
@@ -2173,6 +2271,22 @@ function renderEvalCasesTable() {
     .join("");
 }
 
+async function clearPendingThreads() {
+  const btn = $("btn-clear-pending-threads");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await apiFetch("/api/agent/threads/dismiss-pending", { method: "POST" });
+    state.agent.pendingInterrupt = null;
+    renderInterruptCard(null);
+    await refreshThreads({ autoOpenPaused: false });
+    showToast(`Dismissed ${res.dismissed ?? 0} pending awaiting_approval thread(s).`, "info");
+  } catch (err) {
+    showToast(`Failed to clear pending threads: ${err.message}`, "error");
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function loadAuditDecisions() {
   const tbody = $("audit-decisions-tbody");
   const countPill = $("ledger-count-pill");
@@ -2184,18 +2298,27 @@ async function loadAuditDecisions() {
       countPill.textContent = `${items.length} decision${items.length === 1 ? "" : "s"}`;
     }
     if (!items.length) {
-      tbody.innerHTML = '<tr><td colspan="7" class="table-empty">No human-approved audit decisions recorded yet.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="8" class="table-empty">No human-approved audit decisions recorded yet.</td></tr>';
       return;
     }
     tbody.innerHTML = items
       .map((d) => {
         const cp = d.checkpoint_id || "—";
         const sha = d.payload_sha256 || "—";
+        const aiP = d.ai_proposed_posture || d.posture || "";
+        const finalP = d.posture || "";
+        const isOverride = Boolean(d.human_override);
+        const postureCell = isOverride
+          ? `<span class="pill pill-grey">${escapeHtml(aiP)}</span> → <span class="pill ${posturePillClass(finalP)}">${escapeHtml(finalP)}</span> <span class="pill pill-violet">OVERRIDE</span>`
+          : `<span class="pill ${posturePillClass(finalP)}">${escapeHtml(finalP)}</span>`;
+        const act = d.action_required || defaultActionForPosture(finalP);
+        const actCls = act === "none_compliant" ? "pill-green" : act === "remediate_conflict" ? "pill-red" : "pill-amber";
         return `
           <tr>
             <td class="mono">${escapeHtml(d.id || "")}</td>
             <td class="mono">${escapeHtml(d.control_code || "")}</td>
-            <td><span class="pill ${posturePillClass(d.posture)}">${escapeHtml(d.posture || "")}</span></td>
+            <td>${postureCell}</td>
+            <td><span class="pill ${actCls}">${escapeHtml(formatActionLabel(act))}</span></td>
             <td><span class="pill ${d.approved ? "pill-green" : "pill-red"}">${d.approved ? "YES" : "NO"}</span></td>
             <td>${escapeHtml(d.reviewer || "")}</td>
             <td class="mono" title="${escapeHtml(cp)}">${escapeHtml(cp.length > 18 ? `${cp.slice(0, 18)}…` : cp)}</td>
@@ -2204,7 +2327,7 @@ async function loadAuditDecisions() {
       })
       .join("");
   } catch (err) {
-    tbody.innerHTML = `<tr><td colspan="7" class="table-empty">Failed to load audit ledger: ${escapeHtml(err.message)}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="table-empty">Failed to load audit ledger: ${escapeHtml(err.message)}</td></tr>`;
   }
 }
 
@@ -2707,6 +2830,16 @@ function bindEvents() {
 
   $("btn-hitl-approve").addEventListener("click", () => resumeInterrupt(true));
   $("btn-hitl-reject").addEventListener("click", () => resumeInterrupt(false));
+  const hitlOverrideSel = $("hitl-posture-override");
+  if (hitlOverrideSel) {
+    hitlOverrideSel.addEventListener("change", (e) => {
+      const val = e.target.value || (state.agent.pendingInterrupt && state.agent.pendingInterrupt.posture) || "";
+      const actSel = $("hitl-action-required");
+      if (actSel && val) actSel.value = defaultActionForPosture(val);
+    });
+  }
+  const btnClearPending = $("btn-clear-pending-threads");
+  if (btnClearPending) btnClearPending.addEventListener("click", clearPendingThreads);
   $("btn-refresh-threads").addEventListener("click", () => refreshThreads({ autoOpenPaused: false }));
 
   $("agent-threads-list").addEventListener("click", (e) => {
@@ -2818,6 +2951,7 @@ function init() {
   renderMcpToolArgsForm("search_evidence");
   refreshHealth();
   refreshThreads({ autoOpenPaused: true });
+  loadDocumentFacets();
 }
 
 document.addEventListener("DOMContentLoaded", init);

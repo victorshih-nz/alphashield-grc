@@ -32,7 +32,7 @@ _PROTECTED_ABBREV_RE = re.compile(
     re.I,
 )
 _DECIMAL_OR_CLAUSE_RE = re.compile(r"(\b[A-Za-z0-9]+)\.(?=[A-Za-z0-9])")
-_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|(?<=[。！？；])\s*")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|(?<=[\u3002\uff01\uff1f\uff1b])\s*")
 
 _STOP_WORDS = frozenset(
     {

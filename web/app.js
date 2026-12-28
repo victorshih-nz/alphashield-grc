@@ -1871,7 +1871,7 @@ async function submitDocumentUpload(event) {
     if (isDuplicate) {
       const shaShort = doc.sha256 ? String(doc.sha256).slice(0, 12) : "";
       statusEl.className = "upload-status alert-warn";
-      statusEl.innerHTML = `<strong>Duplicate skipped (防呆):</strong> Identical file already indexed as ${escapeHtml(doc.title || docId)} (<span class="mono">${escapeHtml(docId)}</span>${shaShort ? ` · SHA-256 ${escapeHtml(shaShort)}` : ""} · ${escapeHtml(chunksCount)} chunks).`;
+      statusEl.innerHTML = `<strong>Duplicate Skipped (SHA-256 Match):</strong> Identical file already indexed as ${escapeHtml(doc.title || docId)} (<span class="mono">${escapeHtml(docId)}</span>${shaShort ? ` · SHA-256 ${escapeHtml(shaShort)}` : ""} · ${escapeHtml(chunksCount)} chunks).`;
       statusEl.hidden = false;
       showToast(`Duplicate file skipped — already indexed as ${docId}.`, "warn");
     } else {

@@ -1,13 +1,12 @@
-# AlphaShield GRC — AI Agent MVP (LangGraph · MCP · Hybrid+Rerank RAG · Eval)
+# AlphaShield GRC — AI Agent Studio (LangGraph · MCP · Hybrid/Rerank RAG · Live Eval)
 
-A KISS, single-port, local-first **Compliance & NZ Tax/ISMS Audit Agent** built to demonstrate production LLM application engineering end to end:
+A KISS, single-port, local-first **ISO 27001, NZISM/NZ NCSC, NIST & NZ Tax Compliance AI Agent** built by **Victor Shih** to demonstrate production-grade AI governance and agent engineering end to end:
 
-- **Hybrid RAG + Rerank**: Real PDF (`pypdf`) & Markdown section chunking → SQLite FTS5 **BM25** + 64-dim **Dense Vector** + **RRF** + **Explainable Cross-Feature Reranker** with live before/after rank-delta telemetry and verifiable citations.
-- **Real LangGraph Multi-Agent Orchestration**: `StateGraph` (`Planner → Retriever (MCP) → Assessor → Critic/Verifier ⟲ → Human Approval Gate → Finalize`) with `max_steps` anti-loop guard, Critic hallucination self-correction, **`langgraph.types.interrupt()`**, and **`SqliteSaver`** durable checkpointing across restarts.
-- **Standard MCP (JSON-RPC 2.0) + RBAC**: `tools/list` and `tools/call` exposing read-only tools (`search_evidence`, `get_control_policy`) and a high-risk state-mutating tool (`record_audit_decision`) gated by role (`auditor` vs `read_only`) and explicit human approval.
-- **Context Engineering**: Token budgeter, multi-turn rolling summary compaction, prompt template versioning (`grc-audit-v1.2`), and `<UNTRUSTED_EVIDENCE_DATA>` prompt-injection shielding.
-- **Production Engineering & Observability**: SSE Streaming (`POST /api/agent/stream`), `asyncio.Semaphore` concurrency control, exponential backoff retry, sliding-window rate limiter (optional Redis), Langfuse-compatible SQLite Trace/Span waterfall (optional Langfuse export), and single-container Docker VPS deployment.
-- **25-Case Golden Evaluation & Bad Case Analyzer**: Automated 4-mode Retrieval Ablation (`BM25` vs `Dense` vs `Hybrid RRF` vs `Hybrid+Rerank`) + E2E Task Success, Citation Grounding, Injection Defense, P50/P95 Latency, and Token Cost metrics.
+- **Hybrid RAG, NLP Dynamic Chunking & 768d Local Embeddings**: Real PDF (`pypdf`) & Markdown ingestion with SHA-256 duplicate-upload deduplication, abbreviation-safe sentence splitting, atomic Markdown table protection, complete-sentence overlap, optional semantic cosine-drop breakpoints (`fixed` | `sentence` | `semantic`), Organization & Control Tag metadata filtering, SQLite FTS5 **BM25** + switchable **64-dim Hash / 768-dim Ollama `nomic-embed-text`** + **RRF** + **Explainable 5-Feature Reranker**.
+- **Stateful LangGraph Orchestration & Auditor Override**: Explicit `StateGraph` (`Planner → Retriever (MCP) → Assessor → Critic/Verifier ⟲ → Human Approval Gate → Finalize`) with `max_steps` anti-loop guard, Critic hallucination self-correction, **`langgraph.types.interrupt()`**, **`SqliteSaver`** durable checkpointing, **Auditor Final Posture Override**, **Evidence Action tags** (Supplement / Replace / CAPA), and one-click **CSV Compliance Checklist export**.
+- **Fail-Closed MCP (JSON-RPC 2.0) + Replay-Protected Audit Ledger**: Autonomous agent calls are restricted to read-only tools (`search_evidence`, `get_control_policy`); high-risk ledger writes (`record_audit_decision`) fail closed on RBAC (`-32003`), missing human sign-off (`-32004`), state drift (`HTTP 409`), and checkpoint replay (`-32005 CHECKPOINT_ALREADY_FINALIZED`). Every sign-off pins `reviewer`, frozen `checkpoint_id`, and canonical `payload_sha256`.
+- **Decoder-Level Structured Outputs & Context Engineering**: Pydantic JSON Schema constrained decoding (Ollama `format` / OpenAI `response_format`), token budgeting, multi-turn rolling summary compaction, prompt template versioning (`grc-audit-v1.5`), and `<UNTRUSTED_EVIDENCE_DATA>` prompt-injection isolation.
+- **25-Case Golden Evaluation (CI + Live Local GPU)**: Automated 4-mode Retrieval Ablation (`BM25` vs `Dense` vs `Hybrid RRF` vs `Hybrid+Rerank`), Critic pass-1 catch vs. `max_steps` halt telemetry, fault-injection probe verification, and live local RTX 5060 benchmarks (`qwen3:8b` + `nomic-embed-text` 768d at `$0` API cost).
 
 ---
 
@@ -36,7 +35,8 @@ A KISS, single-port, local-first **Compliance & NZ Tax/ISMS Audit Agent** built 
 | **Hybrid RRF** ($k=60$) | 97.7% | 97.0% | 2.5 ms | +8.4 pp MRR over dense-only |
 | **Hybrid + Cross-Feature Rerank** | **97.7%** | **97.7%** | **3.2 ms** | +9.1 pp MRR over dense-only with per-doc diversity demotion |
 
-- **E2E Agent Quality**: **100% Task Success (25/25)** · **100% Citation Grounding** · **100% Prompt Injection Defense** · **P95 Latency 28–36 ms** · **822 avg tokens/task** (`$0.0044` cloud-equivalent est. for 25 cases).
+- **E2E Agent Quality (Deterministic CI)**: **100% Task Success (25/25)** · **100% Citation Grounding** · **100% Prompt Injection Defense** · **P95 Latency 28 ms** · **Fault-Injection Probe VERIFIED**.
+- **Live Local GPU Benchmark (RTX 5060 8 GB · Ollama `qwen3:8b` + `nomic-embed-text` 768d · `$0` API cost)**: **100% JSON Schema Valid (25/25)** · **100% Citation Grounding (25/25)** · **100% Pass-1 Clean** · **0 `max_steps` Halts** · **96%–100% Task Success** · **Hybrid+Rerank `97.7%` MRR@5 (+9.8 pp over pure 768d dense `87.9%`)**. See full breakdown in [docs/V1_2_UPGRADE_REPORT.md](docs/V1_2_UPGRADE_REPORT.md).
 
 ---
 
@@ -61,9 +61,9 @@ Open **http://127.0.0.1:8000/**:
 
 Optional flags:
 ```powershell
-.\start.ps1 --open                                 # Launch and open browser
-.\start.ps1 --llm ollama --ollama-model qwen3:8b   # Use local Ollama instead of deterministic Fake LLM
-.\start.ps1 --port 8080                            # Custom loopback port
+python run.py --open                                                         # Launch and open browser
+python run.py --llm ollama --ollama-model qwen3:8b-q4_K_M --embed ollama    # Full local GPU stack (qwen3:8b + 768d nomic-embed-text)
+python run.py --port 8080                                                    # Custom loopback port
 ```
 
 ---
@@ -86,10 +86,12 @@ Optional flags:
 
 ---
 
-## Architecture Playbook, Tests & VPS Deployment
+## Benchmark Reports, Tests & VPS Deployment
 
-- **Architecture, Principles & Interview Q&A Playbook**: [docs/INTERVIEW_ARCHITECTURE_PLAYBOOK.md](docs/INTERVIEW_ARCHITECTURE_PLAYBOOK.md)
-- **Static Portfolio Showcase Page (for Synology NAS / Static Hosting)**: [docs/website-showcase/alphashield-grc.html](docs/website-showcase/alphashield-grc.html)
+- **v1.2 Live Local GPU Benchmark & Upgrade Report**: [docs/V1_2_UPGRADE_REPORT.md](docs/V1_2_UPGRADE_REPORT.md)
+- **v1.1 Immutable Audit & Live 8B Baseline Report**: [docs/V1_1_BENCHMARK_AND_AUDIT_REPORT.md](docs/V1_1_BENCHMARK_AND_AUDIT_REPORT.md)
+- **Static Portfolio Showcase Page**: [docs/website-showcase/alphashield-grc.html](docs/website-showcase/alphashield-grc.html)
+- **Open-Core Note**: This public repository contains the open-source orchestration engine, governance controls, and synthetic FinTech demo corpus (zero copyrighted ISO standard text). Private audit checklists, holdout evaluation suites, and enterprise connectors are maintained outside this repository.
 - **Automated Tests & Linter**:
   ```bash
   pytest -v tests/

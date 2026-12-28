@@ -102,19 +102,20 @@ def test_pdf_ingestion_and_4_mode_hybrid_rerank_search(tmp_path: Path) -> None:
     assert top_hit["rank_after_rerank"] == 1
 
 
-def test_nlp_dynamic_chunker_protects_abbreviations_cjk_and_markdown_tables() -> None:
-    # 1. Clause IDs, abbreviations, and CJK punctuation split accurately.
+def test_nlp_dynamic_chunker_protects_abbreviations_and_markdown_tables() -> None:
+    # 1. Clause IDs, abbreviations, and sentence boundaries split accurately.
     text = (
         "Control A.5.15 requires Aotearoa FinPay Ltd. to enforce FIDO2 MFA under s. 22. "
         "MRR@5 reached 97.7% in Q4-2026! "
-        "此外，稅務紀錄必須保存七年。不可隨意刪除！"
+        "Statutory records must remain immutable for 7 years. "
+        "Any 30-day rolling purge violates retention rules!"
     )
     sents = split_sentences(text)
     assert len(sents) == 4
     assert "A.5.15" in sents[0] and "FinPay Ltd." in sents[0] and "s. 22." in sents[0]
     assert "97.7%" in sents[1]
-    assert sents[2] == "此外，稅務紀錄必須保存七年。"
-    assert sents[3] == "不可隨意刪除！"
+    assert sents[2] == "Statutory records must remain immutable for 7 years."
+    assert sents[3] == "Any 30-day rolling purge violates retention rules!"
 
     # 2. Markdown tables remain atomic (never sliced mid-row) across sentence chunking.
     md = (

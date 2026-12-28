@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.11,<3.14"
 license = { text = "MIT" }
 authors = [
-  { name = "AlphaShield GRC Engineering" }
+  { name = "Victor Shih" }
 ]
 dependencies = [
   "fastapi>=0.115.6",

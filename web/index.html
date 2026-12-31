@@ -116,6 +116,10 @@
           <span class="telemetry-key">Embed</span>
           <span class="telemetry-val mono" id="health-embed">hash-embed-64-v1</span>
         </div>
+        <div class="telemetry-model">
+          <span class="telemetry-key">Vision</span>
+          <span class="telemetry-val mono" id="health-vision">—</span>
+        </div>
 
         <div class="telemetry-grid">
           <div class="telemetry-stat">
@@ -142,6 +146,7 @@
           <p class="workspace-subtitle" id="workspace-subtitle">LangGraph stateful reasoning, live SSE streaming, MCP tool governance &amp; SQLite Human-in-the-Loop checkpoints.</p>
         </div>
         <div class="header-pills">
+          <span class="pill pill-grey mono" id="header-gpu-pill" title="Local 8 GB VRAM GPU &amp; Vision model status">GPU: Checking…</span>
           <span class="pill pill-role" id="header-role-pill">Role: auditor</span>
           <span class="pill pill-mono" id="header-thread-pill">Thread: new</span>
         </div>
@@ -614,6 +619,7 @@
                   <h3 class="subhead-title" id="vault-chunks-title">Chunk Inspector</h3>
                   <span class="pill pill-grey mono" id="vault-chunks-count">Select a doc</span>
                 </div>
+                <div class="vault-doc-meta-bar" id="vault-doc-meta-bar" hidden></div>
                 <div class="vault-chunk-list" id="vault-chunk-list">
                   <div class="empty-compact">Click any document on the left to inspect its parsed chunks, locators, and token counts.</div>
                 </div>
@@ -621,29 +627,30 @@
             </div>
           </section>
 
-          <!-- Upload PDF / Markdown Form -->
-          <section class="card" aria-label="Upload PDF or Markdown document">
+          <!-- Multi-Format Evidence Ingestion Form -->
+          <section class="card" aria-label="Ingest multi-format evidence">
             <div class="card-header">
-              <h2 class="card-title">Ingest PDF / Markdown</h2>
-              <span class="pill pill-blue">Live Chunk &amp; Index</span>
+              <h2 class="card-title">Ingest Multi-Format Evidence</h2>
+              <span class="pill pill-blue">Text · Office · Screenshots · PDF</span>
             </div>
 
             <div class="seg-tabs" role="tablist" aria-label="Upload input mode">
-              <button type="button" class="seg-tab is-active" data-upload-mode="file" aria-selected="true">Upload File (.pdf / .md / .txt)</button>
+              <button type="button" class="seg-tab is-active" data-upload-mode="file" aria-selected="true">Upload Files (Multi-Format)</button>
               <button type="button" class="seg-tab" data-upload-mode="paste" aria-selected="false">Paste Markdown Text</button>
             </div>
 
             <form id="upload-form" class="upload-form">
               <div id="upload-file-wrap">
                 <label class="dropzone" id="upload-dropzone" for="upload-file">
-                  <input type="file" id="upload-file" class="sr-only" accept=".pdf,.md,.txt,text/markdown,text/plain,application/pdf">
+                  <input type="file" id="upload-file" class="sr-only" multiple accept=".pdf,.md,.txt,.csv,.json,.log,.docx,.xlsx,.pptx,.png,.jpg,.jpeg,.webp">
                   <svg class="icon-lg dropzone-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true">
                     <path d="M12 16V4M12 4L7.5 8.5M12 4L16.5 8.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
                     <path d="M4 15.5V18C4 19.1 4.9 20 6 20H18C19.1 20 20 19.1 20 18V15.5" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
                   </svg>
-                  <span class="dropzone-title">Drop PDF, Markdown, or TXT file here</span>
-                  <span class="dropzone-sub" id="upload-file-label">or click to browse local evidence files</span>
+                  <span class="dropzone-title">Drop PDF, Office (.docx/.xlsx/.pptx), CSV/JSON/Log, or Screenshots (.png/.jpg/.webp)</span>
+                  <span class="dropzone-sub" id="upload-file-label">or click to browse one or multiple local evidence files</span>
                 </label>
+                <div class="selected-files-list" id="upload-selected-files" hidden></div>
               </div>
 
               <div id="upload-paste-wrap" hidden>
@@ -674,9 +681,23 @@
                   <input type="text" id="upload-org" class="input-text" placeholder="e.g. KiwiPay or Public Standard">
                 </div>
                 <div class="field-group">
-                  <label class="field-label" for="upload-control-tags">Control Tags (comma-separated, auto-detected if blank)</label>
-                  <input type="text" id="upload-control-tags" class="input-text mono" placeholder="e.g. A.5.15, A.8.5, NIST-AI-RMF">
+                  <label class="field-label" for="upload-tag-mode">Evidence Control Tagging Mode</label>
+                  <select id="upload-tag-mode" class="select-input">
+                    <option value="auto_if_blank" selected>Auto-detect if blank (Recommended)</option>
+                    <option value="manual">Manual tags only</option>
+                    <option value="auto">Auto-detect only (ignore manual)</option>
+                    <option value="merge">Merge Manual + Auto-detect</option>
+                  </select>
                 </div>
+              </div>
+
+              <div class="field-group">
+                <div class="field-label-row">
+                  <label class="field-label" for="upload-control-tags">Control Tags (comma-separated)</label>
+                  <span class="field-hint" id="upload-tag-mode-hint">Click chips below or type tags; blank auto-detects</span>
+                </div>
+                <input type="text" id="upload-control-tags" class="input-text mono" placeholder="e.g. A.5.15, A.8.13, NIST-AI-RMF">
+                <div class="control-chips-wrap" id="upload-control-chips" role="group" aria-label="Quick control tag picker"></div>
               </div>
 
               <div class="form-grid-2">
@@ -700,7 +721,9 @@
               </div>
 
               <button type="submit" class="btn btn-primary btn-full" id="btn-upload-doc">Ingest &amp; Re-Index Vault</button>
-              <div class="upload-status" id="upload-status" hidden></div>
+              <div class="upload-status" id="upload-result" hidden>
+                <div id="upload-status"></div>
+              </div>
             </form>
           </section>
         </div>
@@ -1070,6 +1093,26 @@
         </section>
       </section>
     </main>
+  </div>
+
+  <!-- Original Raw Evidence Viewer Modal (Strict CSP) -->
+  <div class="modal-backdrop" id="raw-viewer-modal" hidden role="dialog" aria-modal="true" aria-labelledby="raw-viewer-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <div class="modal-title-group">
+          <h2 class="modal-title" id="raw-viewer-title">Original Source</h2>
+          <div class="modal-meta-pills" id="raw-viewer-pills"></div>
+        </div>
+        <div class="modal-actions">
+          <a class="btn btn-secondary btn-xs" id="raw-viewer-open-tab" href="#" target="_blank" rel="noopener noreferrer">Open in New Tab</a>
+          <a class="btn btn-primary btn-xs" id="raw-viewer-download" href="#" download>Download Original</a>
+          <button type="button" class="btn btn-ghost btn-xs" id="btn-close-raw-viewer" aria-label="Close source viewer">Close</button>
+        </div>
+      </div>
+      <div class="modal-body" id="raw-viewer-body">
+        <div class="empty-compact">Loading original evidence…</div>
+      </div>
+    </div>
   </div>
 
   <script type="module" src="/app.js"></script>

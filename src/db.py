@@ -29,6 +29,12 @@ CREATE TABLE IF NOT EXISTS documents (
     doc_type TEXT NOT NULL,
     organization TEXT NOT NULL DEFAULT '',
     control_tags_json TEXT NOT NULL DEFAULT '[]',
+    tag_source TEXT NOT NULL DEFAULT 'auto',
+    extraction_method TEXT NOT NULL DEFAULT 'native_text',
+    ingest_status TEXT NOT NULL DEFAULT 'indexed',
+    ingest_error TEXT NOT NULL DEFAULT '',
+    source_ext TEXT NOT NULL DEFAULT '',
+    storage_path TEXT NOT NULL DEFAULT '',
     sha256 TEXT NOT NULL,
     char_count INTEGER NOT NULL,
     chunk_count INTEGER NOT NULL,
@@ -169,6 +175,31 @@ class Database:
             self._conn.execute(
                 "ALTER TABLE documents ADD COLUMN control_tags_json TEXT NOT NULL DEFAULT '[]'"
             )
+        if "tag_source" not in doc_cols:
+            self._conn.execute(
+                "ALTER TABLE documents ADD COLUMN tag_source TEXT NOT NULL DEFAULT 'auto'"
+            )
+        if "extraction_method" not in doc_cols:
+            self._conn.execute(
+                "ALTER TABLE documents "
+                "ADD COLUMN extraction_method TEXT NOT NULL DEFAULT 'native_text'"
+            )
+        if "ingest_status" not in doc_cols:
+            self._conn.execute(
+                "ALTER TABLE documents ADD COLUMN ingest_status TEXT NOT NULL DEFAULT 'indexed'"
+            )
+        if "ingest_error" not in doc_cols:
+            self._conn.execute(
+                "ALTER TABLE documents ADD COLUMN ingest_error TEXT NOT NULL DEFAULT ''"
+            )
+        if "source_ext" not in doc_cols:
+            self._conn.execute(
+                "ALTER TABLE documents ADD COLUMN source_ext TEXT NOT NULL DEFAULT ''"
+            )
+        if "storage_path" not in doc_cols:
+            self._conn.execute(
+                "ALTER TABLE documents ADD COLUMN storage_path TEXT NOT NULL DEFAULT ''"
+            )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_documents_sha256 ON documents(sha256)"
         )
@@ -233,19 +264,28 @@ class Database:
         org = str(doc.get("organization") or "").strip()
         if not org and str(doc.get("id", "")).startswith("FIN-"):
             org = "Aotearoa FinPay"
+        raw_ext = doc.get("source_ext") or Path(str(doc.get("filename") or "")).suffix
+        source_ext = str(raw_ext).lower()
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO documents
                     (id, title, filename, doc_type, organization, control_tags_json,
-                     sha256, char_count, chunk_count, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     tag_source, extraction_method, ingest_status, ingest_error,
+                     source_ext, storage_path, sha256, char_count, chunk_count, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title=excluded.title,
                     filename=excluded.filename,
                     doc_type=excluded.doc_type,
                     organization=excluded.organization,
                     control_tags_json=excluded.control_tags_json,
+                    tag_source=excluded.tag_source,
+                    extraction_method=excluded.extraction_method,
+                    ingest_status=excluded.ingest_status,
+                    ingest_error=excluded.ingest_error,
+                    source_ext=excluded.source_ext,
+                    storage_path=excluded.storage_path,
                     sha256=excluded.sha256,
                     char_count=excluded.char_count,
                     chunk_count=excluded.chunk_count,
@@ -258,9 +298,15 @@ class Database:
                     doc["doc_type"],
                     org,
                     tags_json,
+                    str(doc.get("tag_source") or "auto"),
+                    str(doc.get("extraction_method") or "native_text"),
+                    str(doc.get("ingest_status") or "indexed"),
+                    str(doc.get("ingest_error") or ""),
+                    source_ext,
+                    str(doc.get("storage_path") or ""),
                     doc["sha256"],
-                    int(doc["char_count"]),
-                    int(doc["chunk_count"]),
+                    int(doc.get("char_count", 0)),
+                    int(doc.get("chunk_count", 0)),
                     doc.get("created_at") or utc_now(),
                 ),
             )
@@ -343,22 +389,104 @@ class Database:
             ).fetchone()
             return self._decode_doc(row) if row else None
 
+    def delete_document(self, doc_id: str) -> dict[str, Any] | None:
+        """Atomically delete a document, its chunks, and synchronized FTS5 index rows."""
+        doc = self.get_document(doc_id)
+        if doc is None:
+            return None
+        with self._lock:
+            chunk_ids = [
+                r["id"]
+                for r in self._conn.execute(
+                    "SELECT id FROM chunks WHERE doc_id = ?", (doc_id,)
+                ).fetchall()
+            ]
+            if chunk_ids:
+                self._conn.executemany(
+                    "DELETE FROM chunks_fts WHERE chunk_id = ?", [(cid,) for cid in chunk_ids]
+                )
+            self._conn.execute("DELETE FROM chunks WHERE doc_id = ?", (doc_id,))
+            self._conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+            self._conn.commit()
+        return doc
+
     def update_document_metadata(
         self,
         doc_id: str,
         *,
         organization: str | None = None,
         control_tags: list[str] | None = None,
+        tag_source: str | None = None,
     ) -> dict[str, Any] | None:
         doc = self.get_document(doc_id)
         if doc is None:
             return None
         new_org = doc.get("organization", "") if organization is None else organization.strip()
         new_tags = doc.get("control_tags", []) if control_tags is None else list(control_tags)
+        new_source = (
+            tag_source
+            if tag_source is not None
+            else ("manual" if control_tags is not None else str(doc.get("tag_source") or "auto"))
+        )
         with self._lock:
             self._conn.execute(
-                "UPDATE documents SET organization = ?, control_tags_json = ? WHERE id = ?",
-                (new_org, json.dumps(new_tags), doc_id),
+                """
+                UPDATE documents
+                SET organization = ?, control_tags_json = ?, tag_source = ?
+                WHERE id = ?
+                """,
+                (new_org, json.dumps(new_tags), new_source, doc_id),
+            )
+            self._conn.commit()
+        return self.get_document(doc_id)
+
+    def update_document_ingestion(
+        self,
+        doc_id: str,
+        *,
+        ingest_status: str,
+        extraction_method: str | None = None,
+        ingest_error: str | None = None,
+        char_count: int | None = None,
+        chunk_count: int | None = None,
+        control_tags: list[str] | None = None,
+        tag_source: str | None = None,
+    ) -> dict[str, Any] | None:
+        doc = self.get_document(doc_id)
+        if doc is None:
+            return None
+        new_method = (
+            extraction_method
+            if extraction_method is not None
+            else str(doc.get("extraction_method") or "native_text")
+        )
+        new_error = (
+            ingest_error if ingest_error is not None else str(doc.get("ingest_error") or "")
+        )
+        new_chars = int(doc.get("char_count", 0)) if char_count is None else int(char_count)
+        new_chunks = int(doc.get("chunk_count", 0)) if chunk_count is None else int(chunk_count)
+        new_tags = doc.get("control_tags", []) if control_tags is None else list(control_tags)
+        new_tag_src = (
+            tag_source if tag_source is not None else str(doc.get("tag_source") or "auto")
+        )
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE documents
+                SET ingest_status = ?, extraction_method = ?, ingest_error = ?,
+                    char_count = ?, chunk_count = ?, control_tags_json = ?, tag_source = ?
+                WHERE id = ?
+                """,
+                (
+                    ingest_status,
+                    new_method,
+                    new_error,
+                    new_chars,
+                    new_chunks,
+                    json.dumps(new_tags),
+                    new_tag_src,
+                    doc_id,
+                ),
             )
             self._conn.commit()
         return self.get_document(doc_id)
@@ -375,7 +503,7 @@ class Database:
                 """
                 SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.locator, c.content,
                        c.token_count, c.embedding_json, d.title AS doc_title, d.doc_type,
-                       d.organization, d.control_tags_json
+                       d.organization, d.control_tags_json, d.extraction_method, d.tag_source
                 FROM chunks c
                 JOIN documents d ON d.id = c.doc_id
                 ORDER BY c.doc_id, c.chunk_index
@@ -400,7 +528,8 @@ class Database:
             rows = self._conn.execute(
                 """
                 SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.locator, c.content,
-                       c.token_count, d.title AS doc_title, d.doc_type
+                       c.token_count, d.title AS doc_title, d.doc_type,
+                       d.extraction_method, d.tag_source
                 FROM chunks c
                 JOIN documents d ON d.id = c.doc_id
                 WHERE c.doc_id = ?
@@ -419,7 +548,7 @@ class Database:
                 """
                 SELECT c.id AS chunk_id, c.doc_id, c.chunk_index, c.locator, c.content,
                        c.token_count, c.embedding_json, d.title AS doc_title, d.doc_type,
-                       d.organization, d.control_tags_json,
+                       d.organization, d.control_tags_json, d.extraction_method, d.tag_source,
                        bm25(chunks_fts) AS raw_bm25
                 FROM chunks_fts
                 JOIN chunks c ON c.id = chunks_fts.chunk_id

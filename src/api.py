@@ -15,11 +15,12 @@ import io
 import json
 import logging
 import mimetypes
+import re
 import threading
 import time
-import uuid
 from collections import deque
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -33,6 +34,8 @@ from src.config import Settings
 from src.context import ContextManager
 from src.db import Database
 from src.eval_harness import run_golden_eval
+from src.gpu_manager import GPUModelManager
+from src.ingestion import ALLOWED_UPLOAD_EXTS, VALID_TAG_MODES, IngestionService, VisionFn
 from src.llm import LLMClient
 from src.mcp_server import MCPServer
 from src.observability import TraceRecorder
@@ -41,7 +44,7 @@ from src.seed_data import seed_database
 
 WEB_ROOT = Path(__file__).resolve().parent.parent / "web"
 ALLOWED_STATIC_EXTS = frozenset({".html", ".css", ".js", ".svg", ".png", ".ico", ".json"})
-ALLOWED_UPLOAD_EXTS = frozenset({".pdf", ".md", ".txt", ".csv", ".json"})
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
 logger = logging.getLogger(__name__)
 
 UI_SECURITY_HEADERS = {
@@ -168,6 +171,7 @@ class RagSearchRequest(BaseModel):
 class DocumentMetadataUpdateRequest(BaseModel):
     organization: str | None = Field(default=None, max_length=128)
     control_tags: list[str] | str | None = Field(default=None)
+    tag_source: str | None = Field(default=None, max_length=32)
 
 
 # ---------------------------------------------------------------------------
@@ -179,11 +183,50 @@ def _sse_frame(payload: dict[str, Any]) -> str:
     return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
 
 
+def _format_upload_item(ingested: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a single `IngestionService.ingest_upload` result for REST responses."""
+    is_dup = bool(ingested.get("duplicate"))
+    is_queued = bool(ingested.get("queued"))
+    chunks_created = (
+        0
+        if (is_dup or is_queued)
+        else int(ingested.get("chunks_created", ingested.get("chunk_count", 0)))
+    )
+    item: dict[str, Any] = {
+        "document": ingested,
+        "chunks_created": chunks_created,
+        "duplicate": is_dup,
+        "queued_for_vision": is_queued,
+    }
+    if is_dup:
+        sha = str(ingested.get("sha256") or "")
+        item["message"] = (
+            f"Duplicate file detected (identical SHA-256: {sha[:12]}). "
+            f"Skipped re-indexing; already stored as '{ingested['id']}' ({ingested['title']})."
+        )
+    elif is_queued:
+        item["message"] = (
+            f"Queued '{ingested['title']}' for local Vision micro-batch OCR parsing."
+        )
+    return item
+
+
+def _parse_bounded_int(raw: Any, *, default: int, low: int, high: int, name: str) -> int:
+    if raw is None or raw == "":
+        return default
+    try:
+        val = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid integer for '{name}'.") from exc
+    return max(low, min(high, val))
+
+
 def create_app(
     settings: Settings | None = None,
     *,
     auto_seed: bool = True,
     web_root: Path | None = None,
+    vision_fn: VisionFn | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
     db = Database(cfg.sqlite_path)
@@ -192,6 +235,7 @@ def create_app(
         embedding_provider=cfg.embedding_provider,
         ollama_embed_model=cfg.ollama_embed_model,
         ollama_base_url=cfg.ollama_base_url,
+        ollama_embed_keep_alive=cfg.ollama_embed_keep_alive,
         default_chunk_strategy=cfg.chunk_strategy,
     )
     if auto_seed:
@@ -209,7 +253,9 @@ def create_app(
         else:
             rag.embedding_dim = stored_dim
 
-    llm = LLMClient(cfg)
+    gpu_manager = GPUModelManager(cfg)
+    llm = LLMClient(cfg, gpu_manager=gpu_manager)
+    ingestion = IngestionService(cfg, db, rag, gpu_manager, vision_fn=vision_fn)
     ctx_mgr = ContextManager()
     mcp = MCPServer(db, rag)
     tracer = TraceRecorder(db, cfg)
@@ -226,6 +272,13 @@ def create_app(
     static_root = (web_root or WEB_ROOT).resolve()
     gzip_cache: dict[tuple[str, int], bytes] = {}
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            ingestion.shutdown(timeout=3.0)
+
     app = FastAPI(
         title="AlphaShield GRC — AI Agent MVP",
         version="0.2.0",
@@ -237,11 +290,14 @@ def create_app(
         docs_url="/api/docs",
         redoc_url=None,
         openapi_url="/api/openapi.json",
+        lifespan=lifespan,
     )
 
     app.state.settings = cfg
     app.state.db = db
     app.state.rag = rag
+    app.state.gpu_manager = gpu_manager
+    app.state.ingestion = ingestion
     app.state.llm = llm
     app.state.mcp = mcp
     app.state.tracer = tracer
@@ -265,10 +321,12 @@ def create_app(
         response: Response = await call_next(request)
         if is_api and not path.startswith("/api/docs"):
             for k, v in API_SECURITY_HEADERS.items():
+                if k == "Content-Security-Policy" and path.endswith("/raw"):
+                    continue
                 response.headers.setdefault(k, v)
         return response
 
-    # --- Health --------------------------------------------------------------
+    # --- Health & GPU Orchestration ------------------------------------------
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -277,6 +335,7 @@ def create_app(
             "status": "ok",
             "llm_provider": cfg.llm_provider,
             "model": cfg.effective_model,
+            "vision_model": cfg.ollama_vision_model,
             "structured_outputs": cfg.use_structured_outputs,
             "embedding_provider": rag.embedding_provider,
             "embedding_model": rag.active_embedding_model,
@@ -290,7 +349,21 @@ def create_app(
             "chunks_count": counts["chunks"],
             "traces_count": counts["traces"],
             "controls_count": counts["controls"],
+            "gpu": gpu_manager.status(),
         }
+
+    @app.get("/api/controls")
+    def list_controls() -> dict[str, Any]:
+        items = db.list_controls()
+        return {"items": items, "total": len(items)}
+
+    @app.get("/api/gpu/status")
+    def gpu_status() -> dict[str, Any]:
+        return gpu_manager.status()
+
+    @app.post("/api/gpu/prewarm")
+    def gpu_prewarm() -> dict[str, Any]:
+        return gpu_manager.prewarm_chat()
 
     # --- Agent Studio (SSE Streaming + LangGraph HITL Resume) ----------------
 
@@ -501,9 +574,23 @@ def create_app(
 
     # --- Documents & RAG / Rerank Lab ----------------------------------------
 
+    def _has_raw_file(doc: dict[str, Any]) -> bool:
+        storage_raw = str(doc.get("storage_path") or "").strip()
+        if not storage_raw:
+            return False
+        try:
+            uploads_root = Path(cfg.uploads_dir).resolve()
+            candidate = Path(storage_raw).resolve()
+            return candidate.is_relative_to(uploads_root) and candidate.is_file()
+        except OSError:
+            return False
+
+    def _enrich_doc(doc: dict[str, Any]) -> dict[str, Any]:
+        return {**doc, "has_raw_file": _has_raw_file(doc)}
+
     @app.get("/api/documents")
     def list_documents() -> dict[str, Any]:
-        items = db.list_documents()
+        items = [_enrich_doc(d) for d in db.list_documents()]
         facets = db.get_document_facets()
         return {"items": items, "total": len(items), **facets}
 
@@ -523,11 +610,129 @@ def create_app(
             else None
         )
         updated = db.update_document_metadata(
-            doc_id, organization=payload.organization, control_tags=tags
+            doc_id,
+            organization=payload.organization,
+            control_tags=tags,
+            tag_source=payload.tag_source,
         )
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
-        return {"document": updated}
+        return {"document": _enrich_doc(updated)}
+
+    @app.post("/api/documents/{doc_id}/retry-vision")
+    def retry_document_vision(doc_id: str) -> dict[str, Any]:
+        try:
+            result = ingestion.retry_vision(doc_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "document": _enrich_doc(result["document"]),
+            "queued": bool(result.get("queued", True)),
+            "gpu": result.get("gpu", gpu_manager.status()),
+        }
+
+    @app.get("/api/documents/{doc_id}/raw")
+    def get_document_raw(doc_id: str, download: bool = False) -> Response:
+        doc = db.get_document(doc_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
+
+        safe_name = Path(str(doc.get("filename") or f"{doc_id}.txt")).name
+        safe_name = safe_name.replace('"', "").replace("\r", "").replace("\n", "")
+        ext = (doc.get("source_ext") or Path(safe_name).suffix or ".txt").lower()
+        uploads_root = Path(cfg.uploads_dir).resolve()
+        storage_raw = str(doc.get("storage_path") or "").strip()
+
+        mime_map = {
+            ".png": "image/png",
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".webp": "image/webp",
+            ".pdf": "application/pdf",
+            ".md": "text/plain; charset=utf-8",
+            ".txt": "text/plain; charset=utf-8",
+            ".log": "text/plain; charset=utf-8",
+            ".csv": "text/csv; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        }
+
+        if storage_raw:
+            candidate = Path(storage_raw).resolve()
+            if candidate.is_relative_to(uploads_root) and candidate.is_file():
+                media_type = mime_map.get(ext, "application/octet-stream")
+                is_office = ext in {".docx", ".xlsx", ".pptx"}
+                disposition = "attachment" if (download or is_office) else "inline"
+                csp = (
+                    "default-src 'self'; frame-ancestors 'none'"
+                    if (ext in {".pdf", ".png", ".jpg", ".jpeg", ".webp"} and not download)
+                    else "default-src 'none'; frame-ancestors 'none'"
+                )
+                return Response(
+                    content=candidate.read_bytes(),
+                    media_type=media_type,
+                    headers={
+                        "Content-Disposition": f'{disposition}; filename="{safe_name}"',
+                        "X-Source-Mode": "original",
+                        "Content-Security-Policy": csp,
+                    },
+                )
+
+        # Fallback for built-in seeded documents or pre-v1.3 uploads without raw file on disk.
+        chunks = db.get_chunks_by_doc(doc_id)
+        reconstructed = "\n\n".join(
+            f"### [{c['locator']}]\n{c['content']}" for c in chunks
+        ) or "(No content indexed yet for this document.)"
+        fallback_name = f"{Path(safe_name).stem}.txt"
+        disposition = "attachment" if download else "inline"
+        return Response(
+            content=reconstructed.encode("utf-8"),
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Content-Disposition": f'{disposition}; filename="{fallback_name}"',
+                "X-Source-Mode": "reconstructed",
+                "Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+            },
+        )
+
+    @app.delete("/api/documents/{doc_id}")
+    def delete_document(doc_id: str, force: bool = False) -> dict[str, Any]:
+        doc = db.get_document(doc_id)
+        if doc is None:
+            raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
+        if doc_id.startswith("FIN-") and not force:
+            raise HTTPException(
+                status_code=400,
+                detail="Built-in seeded demo documents are protected. Pass force=true to delete.",
+            )
+
+        deleted = db.delete_document(doc_id)
+        if deleted is None:
+            raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
+
+        file_removed = False
+        storage_raw = str(deleted.get("storage_path") or "").strip()
+        if storage_raw:
+            uploads_root = Path(cfg.uploads_dir).resolve()
+            candidate = Path(storage_raw).resolve()
+            if candidate.is_relative_to(uploads_root) and candidate.is_file():
+                try:
+                    candidate.unlink()
+                    file_removed = True
+                except OSError:
+                    file_removed = False
+
+        return {
+            "deleted": True,
+            "doc_id": doc_id,
+            "title": deleted.get("title", ""),
+            "chunks_deleted": int(deleted.get("chunk_count", 0)),
+            "file_removed": file_removed,
+        }
 
     @app.get("/api/documents/{doc_id}/chunks")
     def list_document_chunks(doc_id: str) -> dict[str, Any]:
@@ -548,14 +753,14 @@ def create_app(
         ]
         return {
             "document_id": doc_id,
-            "document": doc,
+            "document": _enrich_doc(doc),
             "chunks": items,
             "items": items,
             "total": len(items),
         }
 
     @app.post("/api/documents/upload", status_code=status.HTTP_201_CREATED)
-    async def upload_document(request: Request) -> dict[str, Any]:
+    async def upload_document(request: Request) -> Any:
         ctype = (request.headers.get("content-type") or "").lower()
         chunk_size = 450
         chunk_overlap = 80
@@ -563,10 +768,9 @@ def create_app(
         doc_type = "evidence"
         organization = ""
         control_tags: str | list[str] | None = None
+        tag_mode = "auto_if_blank"
         title = ""
-        filename = "uploaded.md"
-        raw_bytes: bytes | None = None
-        text_content: str | None = None
+        items_to_ingest: list[tuple[str, str, bytes]] = []
 
         if "multipart/form-data" in ctype:
             form = await request.form()
@@ -575,81 +779,142 @@ def create_app(
             organization = str(form.get("organization") or "").strip()
             raw_ct = form.get("control_tags")
             control_tags = str(raw_ct).strip() if raw_ct else None
-            chunk_size = max(120, min(2000, int(form.get("chunk_size") or 450)))
-            chunk_overlap = max(0, min(400, int(form.get("chunk_overlap") or 80)))
+            tag_mode = str(form.get("tag_mode") or "auto_if_blank").strip().lower()
+            if tag_mode not in VALID_TAG_MODES:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Invalid tag_mode '{tag_mode}'. Allowed: {sorted(VALID_TAG_MODES)}",
+                )
+            chunk_size = _parse_bounded_int(
+                form.get("chunk_size"), default=450, low=120, high=2000, name="chunk_size"
+            )
+            chunk_overlap = _parse_bounded_int(
+                form.get("chunk_overlap"), default=80, low=0, high=400, name="chunk_overlap"
+            )
             chunk_strategy = str(form.get("chunk_strategy") or rag.default_chunk_strategy).strip()
-            upload = form.get("file")
-            if upload is not None and hasattr(upload, "read"):
-                filename = str(getattr(upload, "filename", "") or "uploaded.md")
-                raw_bytes = await upload.read()
-                if len(raw_bytes) > 15 * 1024 * 1024:
-                    raise HTTPException(status_code=413, detail="File exceeds 15 MB MVP limit.")
+
+            uploads = [
+                item
+                for item in [*form.getlist("files"), *form.getlist("file")]
+                if hasattr(item, "read")
+            ]
+            if uploads:
+                for upload in uploads:
+                    fname = str(getattr(upload, "filename", "") or "uploaded.md").strip()
+                    fname = fname or "uploaded.md"
+                    if Path(fname).suffix.lower() not in ALLOWED_UPLOAD_EXTS:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=(
+                                f"Unsupported file extension for '{fname}'. "
+                                f"Allowed: {sorted(ALLOWED_UPLOAD_EXTS)}"
+                            ),
+                        )
+                    raw_bytes = await upload.read()
+                    if len(raw_bytes) > MAX_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=413, detail="File exceeds 15 MB MVP limit."
+                        )
+                    item_title = title if len(uploads) == 1 else ""
+                    items_to_ingest.append((fname, item_title, raw_bytes))
             elif form.get("content"):
                 text_content = str(form.get("content"))
-                filename = f"{(title or 'pasted').lower().replace(' ', '-')[:40]}.md"
+                if not text_content.strip():
+                    raise HTTPException(status_code=400, detail="'content' must not be empty.")
+                slug = (
+                    re.sub(r"[^a-z0-9_-]+", "-", (title or "pasted").lower()).strip("-")[:40]
+                    or "pasted"
+                )
+                content_bytes = text_content.encode("utf-8")
+                if len(content_bytes) > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="Content exceeds 15 MB MVP limit.")
+                items_to_ingest.append((f"{slug}.md", title, content_bytes))
             else:
-                raise HTTPException(status_code=400, detail="Provide 'file' or 'content'.")
+                raise HTTPException(
+                    status_code=400, detail="Provide 'file', 'files', or 'content'."
+                )
         else:
-            body = await request.json()
+            try:
+                body = await request.json()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail="Invalid JSON body.") from exc
+            if not isinstance(body, dict):
+                raise HTTPException(status_code=400, detail="JSON body must be an object.")
             title = str(body.get("title") or "").strip()
-            filename = str(body.get("filename") or "uploaded.md").strip()
+            filename = str(body.get("filename") or "uploaded.md").strip() or "uploaded.md"
             doc_type = str(body.get("doc_type") or "evidence").strip() or "evidence"
             organization = str(body.get("organization") or "").strip()
             control_tags = body.get("control_tags")
-            chunk_size = max(120, min(2000, int(body.get("chunk_size") or 450)))
-            chunk_overlap = max(0, min(400, int(body.get("chunk_overlap") or 80)))
+            tag_mode = str(body.get("tag_mode") or "auto_if_blank").strip().lower()
+            if tag_mode not in VALID_TAG_MODES:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Invalid tag_mode '{tag_mode}'. Allowed: {sorted(VALID_TAG_MODES)}",
+                )
+            chunk_size = _parse_bounded_int(
+                body.get("chunk_size"), default=450, low=120, high=2000, name="chunk_size"
+            )
+            chunk_overlap = _parse_bounded_int(
+                body.get("chunk_overlap"), default=80, low=0, high=400, name="chunk_overlap"
+            )
             chunk_strategy = str(body.get("chunk_strategy") or rag.default_chunk_strategy).strip()
             text_content = str(body.get("content") or "")
             if not text_content.strip():
                 raise HTTPException(status_code=400, detail="'content' must not be empty.")
+            if Path(filename).suffix.lower() not in ALLOWED_UPLOAD_EXTS:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unsupported file extension. Allowed: {sorted(ALLOWED_UPLOAD_EXTS)}",
+                )
+            content_bytes = text_content.encode("utf-8")
+            if len(content_bytes) > MAX_UPLOAD_BYTES:
+                raise HTTPException(status_code=413, detail="Content exceeds 15 MB MVP limit.")
+            items_to_ingest.append((filename, title, content_bytes))
 
-        if not title:
-            title = Path(filename).stem.replace("-", " ").replace("_", " ").title() or "Uploaded"
+        results: list[dict[str, Any]] = []
+        for fname, item_title, content_bytes in items_to_ingest:
+            try:
+                ingested = await asyncio.to_thread(
+                    ingestion.ingest_upload,
+                    filename=fname,
+                    content_bytes=content_bytes,
+                    title=item_title,
+                    doc_type=doc_type,
+                    organization=organization,
+                    control_tags=control_tags,
+                    tag_mode=tag_mode,
+                    chunk_size=chunk_size,
+                    chunk_overlap=chunk_overlap,
+                    chunk_strategy=chunk_strategy,
+                    skip_if_duplicate=True,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            results.append(_format_upload_item(ingested))
 
-        if Path(filename).suffix.lower() not in ALLOWED_UPLOAD_EXTS:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unsupported file extension. Allowed: {sorted(ALLOWED_UPLOAD_EXTS)}",
-            )
-
-        content_bytes = raw_bytes if raw_bytes is not None else (text_content or "").encode("utf-8")
-        doc_id = f"DOC-{uuid.uuid4().hex[:8].upper()}"
-
-        try:
-            doc = rag.ingest_document(
-                doc_id=doc_id,
-                title=title,
-                filename=filename,
-                content_bytes=content_bytes,
-                doc_type=doc_type,
-                organization=organization,
-                control_tags=control_tags,
-                chunk_size=chunk_size,
-                chunk_overlap=chunk_overlap,
-                chunk_strategy=chunk_strategy,
-                skip_if_duplicate=True,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        is_dup = bool(doc.get("duplicate"))
-        if is_dup:
+        if len(results) == 1 and results[0]["duplicate"]:
             return JSONResponse(
                 status_code=status.HTTP_200_OK,
                 content={
-                    "document": doc,
-                    "chunks_created": 0,
-                    "duplicate": True,
-                    "message": (
-                        f"Duplicate file detected (identical SHA-256: {doc['sha256'][:12]}). "
-                        f"Skipped re-indexing; already stored as '{doc['id']}' ({doc['title']})."
-                    ),
+                    **results[0],
+                    "results": results,
+                    "uploaded_count": 0,
+                    "queued_count": 0,
+                    "duplicate_count": 1,
                 },
             )
+
         return {
-            "document": doc,
-            "chunks_created": doc["chunk_count"],
-            "duplicate": False,
+            "document": results[0]["document"],
+            "chunks_created": sum(int(r.get("chunks_created", 0)) for r in results),
+            "duplicate": all(bool(r.get("duplicate")) for r in results),
+            "queued_for_vision": any(bool(r.get("queued_for_vision")) for r in results),
+            "results": results,
+            "uploaded_count": sum(
+                1 for r in results if not r.get("duplicate") and not r.get("queued_for_vision")
+            ),
+            "queued_count": sum(1 for r in results if r.get("queued_for_vision")),
+            "duplicate_count": sum(1 for r in results if r.get("duplicate")),
         }
 
     @app.post("/api/rag/reindex")
@@ -741,7 +1006,7 @@ def create_app(
             settings=scoped_cfg,
             db=db,
             mcp_server=mcp,
-            llm_client=LLMClient(scoped_cfg),
+            llm_client=LLMClient(scoped_cfg, gpu_manager=gpu_manager),
             context_manager=ctx_mgr,
             tracer=tracer,
         )

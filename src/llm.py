@@ -12,6 +12,7 @@ import json
 import re
 import time
 from collections.abc import AsyncIterator
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from typing import Any, Literal
 
@@ -117,11 +118,17 @@ class LLMClient:
     """Retry-hardened LLM client with deterministic offline fake & async SSE streaming."""
 
     def __init__(
-        self, settings: Settings, *, max_retries: int = 2, base_delay: float = 0.25
+        self,
+        settings: Settings,
+        *,
+        max_retries: int = 2,
+        base_delay: float = 0.25,
+        gpu_manager: Any | None = None,
     ) -> None:
         self.settings = settings
         self.max_retries = max_retries
         self.base_delay = base_delay
+        self.gpu_manager = gpu_manager
 
     def generate(
         self,
@@ -190,6 +197,7 @@ class LLMClient:
                 "model": self.settings.effective_model,
                 "stream": False,
                 "think": False,
+                "keep_alive": self.settings.ollama_chat_keep_alive,
                 "options": {"temperature": 0.1, "num_predict": 420},
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -198,7 +206,12 @@ class LLMClient:
             }
             if self.settings.use_structured_outputs:
                 payload["format"] = AuditAssessmentSchema.model_json_schema()
-            with httpx.Client(timeout=90.0) as client:
+            gpu_ctx = (
+                self.gpu_manager.acquire_chat()
+                if self.gpu_manager is not None
+                else nullcontext()
+            )
+            with gpu_ctx, httpx.Client(timeout=90.0) as client:
                 resp = client.post(url, json=payload)
                 resp.raise_for_status()
                 data = resp.json()
@@ -611,6 +624,7 @@ class LLMClient:
             payload = {
                 "model": self.settings.effective_model,
                 "stream": True,
+                "keep_alive": self.settings.ollama_chat_keep_alive,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_prompt},

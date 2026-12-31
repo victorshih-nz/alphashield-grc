@@ -782,6 +782,10 @@ class AuditAgentRuntime:
             )
 
         trace_id = str(snapshot.values.get("trace_id") or "")
+        prior_thread = self.db.get_agent_thread(thread_id)
+        prior_latency_ms = float(
+            ((prior_thread or {}).get("result") or {}).get("latency_ms") or 0.0
+        )
         resume_payload = {
             "approved": approved,
             "reviewer": reviewer,
@@ -792,9 +796,18 @@ class AuditAgentRuntime:
             "action_required": action_required,
         }
         self.graph.invoke(Command(resume=resume_payload), config=config)
-        return self._finalize_response(thread_id, trace_id, t0)
+        return self._finalize_response(
+            thread_id, trace_id, t0, prior_latency_ms=prior_latency_ms
+        )
 
-    def _finalize_response(self, thread_id: str, trace_id: str, t0: float) -> dict[str, Any]:
+    def _finalize_response(
+        self,
+        thread_id: str,
+        trace_id: str,
+        t0: float,
+        *,
+        prior_latency_ms: float = 0.0,
+    ) -> dict[str, Any]:
         config = {"configurable": {"thread_id": thread_id}}
         snapshot = self.graph.get_state(config)
         values = dict(snapshot.values)
@@ -814,7 +827,7 @@ class AuditAgentRuntime:
             if interrupt_payload is not None
             else values.get("final_status", "completed")
         )
-        latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        latency_ms = round(prior_latency_ms + (time.perf_counter() - t0) * 1000.0, 2)
         human_approved = status == "approved_recorded"
         posture = str(values.get("proposed_posture", "insufficient_evidence"))
 

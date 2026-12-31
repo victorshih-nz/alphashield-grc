@@ -1,12 +1,13 @@
-# AlphaShield GRC — AI Agent Studio (LangGraph · MCP · Hybrid/Rerank RAG · Live Eval)
+# AlphaShield GRC — AI Agent Studio (v1.3 · LangGraph · MCP · Multi-Format Vision RAG)
 
 A KISS, single-port, local-first **ISO 27001, NZISM/NZ NCSC, NIST & NZ Tax Compliance AI Agent** built by **Victor Shih** to demonstrate production-grade AI governance and agent engineering end to end:
 
-- **Hybrid RAG, NLP Dynamic Chunking & 768d Local Embeddings**: Real PDF (`pypdf`) & Markdown ingestion with SHA-256 duplicate-upload deduplication, abbreviation-safe sentence splitting, atomic Markdown table protection, complete-sentence overlap, optional semantic cosine-drop breakpoints (`fixed` | `sentence` | `semantic`), Organization & Control Tag metadata filtering, SQLite FTS5 **BM25** + switchable **64-dim Hash / 768-dim Ollama `nomic-embed-text`** + **RRF** + **Explainable 5-Feature Reranker**.
+- **2-Path Multi-Format Evidence Engine & Local Vision OCR (v1.3)**: Supports 12 evidence formats — **Path A (`Native Fast`, 0 GPU)** parses `.docx`, `.xlsx`, `.pptx` (`MarkItDown`), `.csv` (atomic Markdown tables), `.json`, `.log`, `.md`, `.txt`, and text-selectable `.pdf`; **Path B (`Local VLM`)** routes screenshots (`.png/.jpg/.webp`) and scanned PDF pages (`pypdfium2`, `< 80` chars/page) through a debounced micro-batch worker using local **Ollama `qwen3.5:4b`** (100% 31/31 fact recall, `[ILLEGIBLE]` marking on blurred regions, 0 hallucinations). Includes **Manual / Auto / Merge Control Tagging**, **Original Raw Source Viewer**, **SHA-256 deduplication**, and **single-document rollback**.
+- **8 GB VRAM GPU Orchestrator**: Single-slot GPU mutex with explicit `keep_alive: 0` model eviction between Chat (`qwen3:8b-q4_K_M`, `10m`) and Vision (`qwen3.5:4b`, `90s`), pinned `nomic-embed-text` (`30m`), non-blocking Tab 1 chat pre-warm, and a live header GPU status indicator.
+- **Hybrid RAG, NLP Dynamic Chunking & 768d Local Embeddings**: Abbreviation-safe sentence splitting, atomic Markdown table protection, complete-sentence overlap, optional semantic cosine-drop breakpoints (`fixed` | `sentence` | `semantic`), Organization & Control Tag metadata filtering, SQLite FTS5 **BM25** + switchable **64-dim Hash / 768-dim Ollama `nomic-embed-text`** + **RRF** + **Explainable 5-Feature Reranker** with `VLM OCR` provenance badges.
 - **Stateful LangGraph Orchestration & Auditor Override**: Explicit `StateGraph` (`Planner → Retriever (MCP) → Assessor → Critic/Verifier ⟲ → Human Approval Gate → Finalize`) with `max_steps` anti-loop guard, Critic hallucination self-correction, **`langgraph.types.interrupt()`**, **`SqliteSaver`** durable checkpointing, **Auditor Final Posture Override**, **Evidence Action tags** (Supplement / Replace / CAPA), and one-click **CSV Compliance Checklist export**.
 - **Fail-Closed MCP (JSON-RPC 2.0) + Replay-Protected Audit Ledger**: Autonomous agent calls are restricted to read-only tools (`search_evidence`, `get_control_policy`); high-risk ledger writes (`record_audit_decision`) fail closed on RBAC (`-32003`), missing human sign-off (`-32004`), state drift (`HTTP 409`), and checkpoint replay (`-32005 CHECKPOINT_ALREADY_FINALIZED`). Every sign-off pins `reviewer`, frozen `checkpoint_id`, and canonical `payload_sha256`.
-- **Decoder-Level Structured Outputs & Context Engineering**: Pydantic JSON Schema constrained decoding (Ollama `format` / OpenAI `response_format`), token budgeting, multi-turn rolling summary compaction, prompt template versioning (`grc-audit-v1.5`), and `<UNTRUSTED_EVIDENCE_DATA>` prompt-injection isolation.
-- **25-Case Golden Evaluation (CI + Live Local GPU)**: Automated 4-mode Retrieval Ablation (`BM25` vs `Dense` vs `Hybrid RRF` vs `Hybrid+Rerank`), Critic pass-1 catch vs. `max_steps` halt telemetry, fault-injection probe verification, and live local RTX 5060 benchmarks (`qwen3:8b` + `nomic-embed-text` 768d at `$0` API cost).
+- **Decoder-Level Structured Outputs & 25-Case Golden Evaluation**: Pydantic JSON Schema constrained decoding (Ollama `format` / OpenAI `response_format`), `<UNTRUSTED_EVIDENCE_DATA>` prompt-injection isolation, 4-mode Retrieval Ablation, Critic pass-1 catch vs. `max_steps` halt telemetry, and live RTX 5060 benchmarks at `$0` cloud API cost.
 
 ---
 
@@ -37,6 +38,9 @@ A KISS, single-port, local-first **ISO 27001, NZISM/NZ NCSC, NIST & NZ Tax Compl
 
 - **E2E Agent Quality (Deterministic CI)**: **100% Task Success (25/25)** · **100% Citation Grounding** · **100% Prompt Injection Defense** · **P95 Latency 28 ms** · **Fault-Injection Probe VERIFIED**.
 - **Live Local GPU Benchmark (RTX 5060 8 GB · Ollama `qwen3:8b` + `nomic-embed-text` 768d · `$0` API cost)**: **100% JSON Schema Valid (25/25)** · **100% Citation Grounding (25/25)** · **100% Pass-1 Clean** · **0 `max_steps` Halts** · **96%–100% Task Success** · **Hybrid+Rerank `97.7%` MRR@5 (+9.8 pp over pure 768d dense `87.9%`)**. See full breakdown in [docs/V1_2_UPGRADE_REPORT.md](docs/V1_2_UPGRADE_REPORT.md).
+- **Local Vision OCR Head-to-Head (RTX 5060 8 GB · Okta MFA Console Screenshot + Scanned Backup/IRD PDF Page · 31 Facts + Blurred Fields)**:
+  - **`qwen3.5:4b` (Selected Default · 3.1 GB VRAM)**: **31/31 (100.0%) Fact Recall**, **2/2 `[ILLEGIBLE]`**, **0 Hallucinations**, **25.4 s** total (27% faster, 48% smaller VRAM).
+  - `qwen2.5vl:7b` (6.0 GB VRAM): 30/31 (96.8%) Fact Recall, 2/2 `[ILLEGIBLE]`, 0 Hallucinations, 34.8 s total.
 
 ---
 
@@ -61,33 +65,36 @@ Open **http://127.0.0.1:8000/**:
 
 Optional flags:
 ```powershell
-python run.py --open                                                         # Launch and open browser
-python run.py --llm ollama --ollama-model qwen3:8b-q4_K_M --embed ollama    # Full local GPU stack (qwen3:8b + 768d nomic-embed-text)
-python run.py --port 8080                                                    # Custom loopback port
+python run.py --open                                                                                 # Launch and open browser
+python run.py --llm ollama --ollama-model qwen3:8b-q4_K_M --embed ollama --vision-model qwen3.5:4b   # Full 8 GB local GPU stack
+python run.py --port 8080                                                                            # Custom loopback port
 ```
 
 ---
 
-## Clean Codebase Map (11 Core Modules)
+## Clean Codebase Map (13 Core Modules)
 
 | File | Role |
 |---|---|
-| `src/config.py` | Environment config (`fake` / `ollama` / `openai_compatible`, SQLite, optional Redis/Langfuse) |
-| `src/db.py` | Single-file SQLite WAL database + FTS5 BM25 virtual table + traces, eval runs, audit decisions |
-| `src/rag.py` | PDF/MD parser, section chunker with overlap, embeddings, 4-mode retrieval + Cross-Feature Reranker |
+| `src/config.py` | Environment config (`fake` / `ollama` / `openai_compatible`, GPU VRAM keep-alives, SQLite, optional Redis/Langfuse) |
+| `src/db.py` | Single-file SQLite WAL database + FTS5 BM25 virtual table + traces, eval runs, audit decisions & safe migrations |
+| `src/gpu_manager.py` | 8 GB VRAM single-slot GPU orchestrator (`keep_alive: 0` explicit eviction, Vision/Chat switching, background pre-warm) |
+| `src/ingestion.py` | 2-path multi-format evidence engine (`MarkItDown` + `pypdfium2` + Ollama Vision micro-batch worker + Manual/Auto control tagging) |
+| `src/rag.py` | Section chunker (NLP/semantic/atomic tables), embeddings (64d hash / 768d Ollama), 4-mode retrieval + Cross-Feature Reranker |
 | `src/context.py` | Token budgeting, multi-turn rolling summary compaction, prompt versioning, injection shield |
-| `src/llm.py` | Unified LLM adapter with exponential retry/fallback, cost meter & SSE token streaming |
-| `src/mcp_server.py` | Standard JSON-RPC 2.0 MCP server (`tools/list`, `tools/call`) with RBAC & HITL gates |
-| `src/agent_graph.py` | Real LangGraph `StateGraph` + `SqliteSaver` + `interrupt()` / `Command(resume=...)` + Critic loop |
+| `src/llm.py` | Unified LLM adapter with JSON Schema constrained decoding, exponential retry/fallback, cost meter & SSE streaming |
+| `src/mcp_server.py` | Standard JSON-RPC 2.0 MCP server (`tools/list`, `tools/call`) with RBAC, HITL & replay-protection gates |
+| `src/agent_graph.py` | Real LangGraph `StateGraph` + `SqliteSaver` + `interrupt()` / `Command(resume=...)` + Critic loop + Auditor override |
 | `src/observability.py` | Langfuse-compatible Trace/Span waterfall recorder + optional background Langfuse exporter |
 | `src/eval_harness.py` | 25-case Golden Evaluation benchmark + 4-mode Retrieval Ablation + Bad Case root-cause analyzer |
-| `src/api.py` | FastAPI SSE streaming, multipart PDF/MD upload, MCP endpoint, rate limiter & strict-CSP UI host |
-| `web/{index.html,styles.css,app.js}` | Zero-build, strict-CSP 4-tab Audit Studio UI |
+| `src/api.py` | FastAPI SSE streaming, multi-file upload, raw source viewer, single-doc rollback, GPU status, MCP & strict-CSP UI host |
+| `web/{index.html,styles.css,app.js}` | Zero-build, strict-CSP 4-tab Audit Studio UI with GPU status pill & Original Source Viewer |
 
 ---
 
-## Benchmark Reports, Tests & VPS Deployment
+## User Manual, Benchmark Reports, Tests & VPS Deployment
 
+- **User & Operations Manual (v1.3)**: [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
 - **v1.2 Live Local GPU Benchmark & Upgrade Report**: [docs/V1_2_UPGRADE_REPORT.md](docs/V1_2_UPGRADE_REPORT.md)
 - **v1.1 Immutable Audit & Live 8B Baseline Report**: [docs/V1_1_BENCHMARK_AND_AUDIT_REPORT.md](docs/V1_1_BENCHMARK_AND_AUDIT_REPORT.md)
 - **Static Portfolio Showcase Page**: [docs/website-showcase/alphashield-grc.html](docs/website-showcase/alphashield-grc.html)

@@ -14,6 +14,7 @@ import json
 import re
 import time
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -491,13 +492,14 @@ def embed_texts_ollama(
     *,
     model: str = "nomic-embed-text",
     base_url: str = "http://127.0.0.1:11434",
+    keep_alive: str = "30m",
     timeout: float = 60.0,
 ) -> list[list[float]]:
     """Batch-embed texts via local Ollama `/api/embed` and L2-normalize every vector."""
     if not texts:
         return []
     url = f"{base_url.rstrip('/')}/api/embed"
-    payload = {"model": model, "input": texts}
+    payload: dict[str, Any] = {"model": model, "input": texts, "keep_alive": keep_alive}
     with httpx.Client(timeout=timeout) as client:
         resp = client.post(url, json=payload)
         resp.raise_for_status()
@@ -527,12 +529,14 @@ class RAGEngine:
         embedding_provider: str = "hash",
         ollama_embed_model: str = "nomic-embed-text",
         ollama_base_url: str = "http://127.0.0.1:11434",
+        ollama_embed_keep_alive: str = "30m",
         default_chunk_strategy: str = "sentence",
     ) -> None:
         self.db = db
         self.embedding_provider = embedding_provider
         self.ollama_embed_model = ollama_embed_model
         self.ollama_base_url = ollama_base_url
+        self.ollama_embed_keep_alive = ollama_embed_keep_alive
         self.default_chunk_strategy = (
             default_chunk_strategy
             if default_chunk_strategy in VALID_CHUNK_STRATEGIES
@@ -548,17 +552,22 @@ class RAGEngine:
             return f"ollama:{self.ollama_embed_model}"
         return EMBEDDING_MODEL
 
+    def _embed_ollama_batch(self, texts: list[str]) -> list[list[float]]:
+        """Invoke Ollama `/api/embed` with configured keep-alive pinning."""
+        return embed_texts_ollama(
+            texts,
+            model=self.ollama_embed_model,
+            base_url=self.ollama_base_url,
+            keep_alive=self.ollama_embed_keep_alive,
+        )
+
     def embed_batch(self, texts: list[str]) -> list[list[float]]:
         """Embed a batch of texts using active provider (with safe hash fallback)."""
         if not texts:
             return []
         if self.embedding_provider == "ollama":
             try:
-                vecs = embed_texts_ollama(
-                    texts,
-                    model=self.ollama_embed_model,
-                    base_url=self.ollama_base_url,
-                )
+                vecs = self._embed_ollama_batch(texts)
                 if vecs:
                     self.embedding_dim = len(vecs[0])
                 self.last_embedding_fallback = False
@@ -630,6 +639,94 @@ class RAGEngine:
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
+    def ingest_sections(
+        self,
+        *,
+        doc_id: str,
+        title: str,
+        filename: str,
+        sections: list[tuple[str, str]],
+        sha256: str,
+        doc_type: str = "policy",
+        organization: str = "",
+        control_tags: str | list[str] | None = None,
+        tag_source: str | None = None,
+        extraction_method: str = "native_text",
+        ingest_status: str = "indexed",
+        source_ext: str = "",
+        storage_path: str = "",
+        ingest_error: str = "",
+        chunk_size: int = 450,
+        chunk_overlap: int = 80,
+        chunk_strategy: str | None = None,
+        semantic_threshold: float = 0.45,
+    ) -> dict[str, Any]:
+        """Chunk, embed, and index pre-extracted `(locator, text)` sections into SQLite + FTS5."""
+        safe_name = validate_safe_filename(filename)
+        strat = chunk_strategy or self.default_chunk_strategy
+
+        def _embed_doc_chunks(texts: list[str]) -> list[list[float]]:
+            if self.embedding_provider == "ollama" and "nomic" in self.ollama_embed_model.lower():
+                return self.embed_batch([f"search_document: {title}: {t}" for t in texts])
+            return self.embed_batch(texts)
+
+        chunks = chunk_sections(
+            doc_id,
+            sections,
+            chunk_size=chunk_size,
+            chunk_overlap=chunk_overlap,
+            strategy=strat,
+            semantic_threshold=semantic_threshold,
+            embed_batch_fn=_embed_doc_chunks,
+        )
+        total_chars = sum(len(text) for _, text in sections)
+        if tag_source is not None:
+            resolved_tags = parse_control_tags(control_tags) if control_tags else []
+            resolved_tag_source = tag_source
+        else:
+            explicit_tags = parse_control_tags(control_tags) if control_tags else []
+            if explicit_tags:
+                resolved_tags = explicit_tags
+                resolved_tag_source = "manual"
+            else:
+                sample_head = f"{title}\n" + "\n".join(text[:800] for _, text in sections[:2])
+                resolved_tags = parse_control_tags(None, fallback_text=sample_head)
+                resolved_tag_source = "auto"
+
+        resolved_org = organization.strip()
+        if not resolved_org:
+            if doc_id.startswith("FIN-"):
+                resolved_org = "Aotearoa FinPay"
+            elif any(k in title.lower() for k in ("nist", "ncsc", "psr", "nzism")):
+                resolved_org = "Public Standard"
+        resolved_ext = (source_ext or Path(safe_name).suffix).lower()
+
+        doc_meta = {
+            "id": doc_id,
+            "title": title,
+            "filename": safe_name,
+            "doc_type": doc_type,
+            "organization": resolved_org,
+            "control_tags": resolved_tags,
+            "tag_source": resolved_tag_source,
+            "extraction_method": extraction_method,
+            "ingest_status": ingest_status,
+            "ingest_error": ingest_error,
+            "source_ext": resolved_ext,
+            "storage_path": storage_path,
+            "sha256": sha256,
+            "char_count": total_chars,
+            "chunk_count": len(chunks),
+        }
+        self.db.upsert_document(doc_meta)
+        self.db.replace_document_chunks(doc_id, title, chunks)
+        return {
+            **doc_meta,
+            "embedding_model": self.active_embedding_model,
+            "embedding_dim": self.embedding_dim,
+            "chunk_strategy": strat,
+        }
+
     def ingest_document(
         self,
         *,
@@ -662,50 +759,20 @@ class RAGEngine:
                 }
 
         sha256, sections = parse_document_bytes(safe_name, content_bytes)
-        strat = chunk_strategy or self.default_chunk_strategy
-
-        def _embed_doc_chunks(texts: list[str]) -> list[list[float]]:
-            if self.embedding_provider == "ollama" and "nomic" in self.ollama_embed_model.lower():
-                return self.embed_batch([f"search_document: {title}: {t}" for t in texts])
-            return self.embed_batch(texts)
-
-        chunks = chunk_sections(
-            doc_id,
-            sections,
+        return self.ingest_sections(
+            doc_id=doc_id,
+            title=title,
+            filename=safe_name,
+            sections=sections,
+            sha256=sha256,
+            doc_type=doc_type,
+            organization=organization,
+            control_tags=control_tags,
             chunk_size=chunk_size,
             chunk_overlap=chunk_overlap,
-            strategy=strat,
+            chunk_strategy=chunk_strategy,
             semantic_threshold=semantic_threshold,
-            embed_batch_fn=_embed_doc_chunks,
         )
-        total_chars = sum(len(text) for _, text in sections)
-        sample_head = f"{title}\n" + "\n".join(text[:800] for _, text in sections[:2])
-        resolved_tags = parse_control_tags(control_tags, fallback_text=sample_head)
-        resolved_org = organization.strip()
-        if not resolved_org:
-            if doc_id.startswith("FIN-"):
-                resolved_org = "Aotearoa FinPay"
-            elif any(k in title.lower() for k in ("nist", "ncsc", "psr", "nzism")):
-                resolved_org = "Public Standard"
-        doc_meta = {
-            "id": doc_id,
-            "title": title,
-            "filename": safe_name,
-            "doc_type": doc_type,
-            "organization": resolved_org,
-            "control_tags": resolved_tags,
-            "sha256": sha256,
-            "char_count": total_chars,
-            "chunk_count": len(chunks),
-        }
-        self.db.upsert_document(doc_meta)
-        self.db.replace_document_chunks(doc_id, title, chunks)
-        return {
-            **doc_meta,
-            "embedding_model": self.active_embedding_model,
-            "embedding_dim": self.embedding_dim,
-            "chunk_strategy": strat,
-        }
 
     def search(
         self,
@@ -788,6 +855,10 @@ class RAGEngine:
         else:
             raise ValueError(f"Unsupported retrieval mode: {mode}")
 
+        for hit in hits:
+            hit.setdefault("extraction_method", "native_text")
+            hit.setdefault("tag_source", "auto")
+
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
             "query": query,
@@ -825,6 +896,8 @@ class RAGEngine:
                     "doc_title": row["doc_title"],
                     "doc_type": row["doc_type"],
                     "organization": row.get("organization", ""),
+                    "extraction_method": str(row.get("extraction_method") or "native_text"),
+                    "tag_source": str(row.get("tag_source") or "auto"),
                     "locator": row["locator"],
                     "content": row["content"],
                     "token_count": int(row["token_count"]),
@@ -884,6 +957,8 @@ class RAGEngine:
                     "doc_title": row["doc_title"],
                     "doc_type": row["doc_type"],
                     "organization": row.get("organization", ""),
+                    "extraction_method": str(row.get("extraction_method") or "native_text"),
+                    "tag_source": str(row.get("tag_source") or "auto"),
                     "locator": row["locator"],
                     "content": row["content"],
                     "token_count": int(row["token_count"]),

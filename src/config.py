@@ -39,6 +39,15 @@ class Settings(BaseSettings):
     ollama_embed_model: str = "nomic-embed-text"
     chunk_strategy: Literal["fixed", "sentence", "semantic"] = "sentence"
 
+    # Local 8 GB VRAM orchestration & multi-format evidence vision parsing (v1.3).
+    ollama_vision_model: str = "qwen3.5:4b"
+    ollama_embed_keep_alive: str = "30m"
+    ollama_chat_keep_alive: str = "10m"
+    ollama_vision_keep_alive: str = "90s"
+    ingest_batch_debounce_sec: float = Field(default=1.5, ge=0.0, le=30.0)
+    pdf_vlm_min_chars_per_page: int = Field(default=80, ge=0, le=2000)
+    uploads_dir: str = "data/uploads"
+
     # Local-first SQLite persistence (WAL-enabled); auto-creates parent directory.
     sqlite_path: str = "data/alphashield_mvp.db"
 

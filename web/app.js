@@ -12,7 +12,7 @@ const WORKSPACE_META = {
   rag: {
     title: "RAG & Rerank Lab",
     subtitle:
-      "PDF/Markdown chunk ingestion, SQLite FTS5 BM25 + Dense RRF + Explainable Cross-Feature Reranking.",
+      "Multi-format evidence ingestion (PDF, Office, Screenshots via local VLM), SQLite FTS5 BM25 + Dense RRF + Explainable Reranking.",
   },
   eval: {
     title: "Golden Eval & Bad Cases",
@@ -90,10 +90,33 @@ const COMPARE_MODE_META = [
   { key: "hybrid_rerank", label: "Hybrid + Rerank" },
 ];
 
+const FRAMEWORK_CONTROL_CHIPS = ["NIST-AI-RMF", "NIST-CSF", "NZ-NCSC", "ISO-27001"];
+
+const FALLBACK_CONTROL_CODES = [
+  "A.5.15",
+  "A.8.13",
+  "A.5.23",
+  "A.8.15",
+  "A.5.30",
+  "A.8.5",
+  "NZ-TAX-01",
+  "NZ-GST-02",
+];
+
+const IMAGE_FILE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
+
+const GPU_POLL_INTERVAL_MS = 2500;
+
 const state = {
   activeTab: "agent",
   role: "auditor",
   health: { status: "loading", model: "connecting…", docs: null, chunks: null, traces: null },
+  gpu: {
+    status: null,
+    pollTimer: null,
+    wasBusy: false,
+    vaultSyncActive: false,
+  },
   agent: {
     threadId: createThreadId(),
     streaming: false,
@@ -122,7 +145,9 @@ const state = {
     documents: [],
     selectedDocId: null,
     uploadMode: "file",
-    selectedFile: null,
+    selectedFiles: [],
+    controls: [],
+    controlsLoaded: false,
   },
   evalData: {
     latestRun: null,
@@ -280,6 +305,22 @@ function formatTime(iso) {
   }
 }
 
+function formatDateTime(iso, { withSeconds = false } = {}) {
+  if (!iso) return "";
+  try {
+    const dt = new Date(iso);
+    if (Number.isNaN(dt.getTime())) return String(iso);
+    const pad = (n) => String(n).padStart(2, "0");
+    const datePart = `${dt.getFullYear()}-${pad(dt.getMonth() + 1)}-${pad(dt.getDate())}`;
+    const timePart = withSeconds
+      ? `${pad(dt.getHours())}:${pad(dt.getMinutes())}:${pad(dt.getSeconds())}`
+      : `${pad(dt.getHours())}:${pad(dt.getMinutes())}`;
+    return `${datePart} ${timePart}`;
+  } catch {
+    return String(iso);
+  }
+}
+
 function posturePillClass(posture) {
   const p = String(posture || "").toLowerCase().trim();
   if (
@@ -412,8 +453,14 @@ function switchTab(tabKey) {
   $("workspace-title").textContent = WORKSPACE_META[tabKey].title;
   $("workspace-subtitle").textContent = WORKSPACE_META[tabKey].subtitle;
 
-  if (tabKey === "rag") {
+  if (tabKey === "agent") {
+    triggerGpuPrewarm();
+  } else if (tabKey === "rag") {
     loadDocuments();
+    loadGpuStatus();
+    if (!state.rag.controlsLoaded) {
+      loadControlCatalog();
+    }
   } else if (tabKey === "eval") {
     loadOllamaModels();
     if (!state.evalData.loaded) {
@@ -511,6 +558,125 @@ async function refreshHealth() {
     dot.className = "status-dot is-error";
     $("health-model").textContent = "API offline";
   }
+}
+
+function stopGpuPoll() {
+  if (state.gpu.pollTimer !== null) {
+    window.clearTimeout(state.gpu.pollTimer);
+    state.gpu.pollTimer = null;
+  }
+}
+
+function scheduleGpuPoll(delayMs = GPU_POLL_INTERVAL_MS) {
+  stopGpuPoll();
+  state.gpu.pollTimer = window.setTimeout(() => {
+    state.gpu.pollTimer = null;
+    loadGpuStatus({ syncVault: state.gpu.vaultSyncActive || state.activeTab === "rag" });
+  }, delayMs);
+}
+
+function applyGpuStatus(data) {
+  if (!data || typeof data !== "object") return false;
+  state.gpu.status = data;
+
+  const pill = $("header-gpu-pill");
+  const visionEl = $("health-vision");
+  const gpuState = String(data.state || "idle").toLowerCase();
+  const provider = String(data.provider || "fake").toLowerCase();
+  const queued = Number(data.queued_count || 0);
+  const done = Number(data.progress_done || 0);
+  const total = Number(data.progress_total || 0);
+
+  if (visionEl) {
+    visionEl.textContent = data.vision_model || "—";
+  }
+
+  if (pill) {
+    if (gpuState === "vision") {
+      pill.className = "pill pill-blue mono is-pulsing";
+      pill.textContent = total > 0 ? `GPU: Vision Parsing ${done}/${total}` : "GPU: Vision Parsing…";
+    } else if (gpuState === "switching") {
+      pill.className = "pill pill-amber mono is-pulsing";
+      pill.textContent = "GPU: Switching Model…";
+    } else if (queued > 0) {
+      pill.className = "pill pill-blue mono";
+      pill.textContent = `GPU: Vision Queued (${queued})`;
+    } else if (provider === "ollama") {
+      const readyModel = data.loaded_model || data.chat_model || "Ollama";
+      pill.className = "pill pill-green mono";
+      pill.textContent = `GPU: ${readyModel} Ready`;
+    } else {
+      pill.className = "pill pill-grey mono";
+      pill.textContent = "GPU: Offline / Vision Ready";
+    }
+
+    const tooltipParts = [
+      `Provider: ${provider}`,
+      `State: ${gpuState}`,
+      data.loaded_model ? `Loaded: ${data.loaded_model}` : null,
+      data.chat_model ? `Chat: ${data.chat_model}` : null,
+      data.vision_model ? `Vision: ${data.vision_model}` : null,
+      data.active_doc_title ? `Active doc: ${data.active_doc_title}` : null,
+      data.last_switch_ms ? `Last switch: ${formatMs(data.last_switch_ms)}` : null,
+    ].filter(Boolean);
+    pill.title = tooltipParts.join(" · ");
+  }
+
+  return queued > 0 || gpuState === "vision" || gpuState === "switching";
+}
+
+async function loadGpuStatus({ syncVault = false } = {}) {
+  try {
+    const data = await apiFetch("/api/gpu/status");
+    const gpuBusy = applyGpuStatus(data);
+
+    if (syncVault) {
+      await loadDocuments({ silent: true, refreshSelectedIfChanged: true, skipGpuTrigger: true });
+    }
+
+    const hasPendingDocs = state.rag.documents.some(
+      (d) => d.ingest_status === "queued" || d.ingest_status === "parsing_vlm"
+    );
+
+    if (gpuBusy || (state.gpu.vaultSyncActive && hasPendingDocs)) {
+      state.gpu.wasBusy = true;
+      scheduleGpuPoll(GPU_POLL_INTERVAL_MS);
+    } else {
+      stopGpuPoll();
+      if (state.gpu.wasBusy || state.gpu.vaultSyncActive) {
+        state.gpu.wasBusy = false;
+        state.gpu.vaultSyncActive = false;
+        if (!syncVault) {
+          await loadDocuments({ silent: true, refreshSelectedIfChanged: true, skipGpuTrigger: true });
+        }
+        refreshHealth();
+      }
+    }
+  } catch {
+    stopGpuPoll();
+    const pill = $("header-gpu-pill");
+    if (pill && !state.gpu.status) {
+      pill.className = "pill pill-grey mono";
+      pill.textContent = "GPU: Offline / Vision Ready";
+    }
+  }
+}
+
+function triggerGpuPrewarm() {
+  fetch("/api/gpu/prewarm", { method: "POST" })
+    .then((resp) => (resp.ok ? resp.json() : null))
+    .then((data) => {
+      if (data && data.status) {
+        const busy = applyGpuStatus(data.status);
+        if (busy) {
+          state.gpu.wasBusy = true;
+          scheduleGpuPoll(GPU_POLL_INTERVAL_MS);
+        }
+      }
+    })
+    .catch(() => {
+      // Silent fire-and-forget pre-warm on Tab 1 focus.
+    });
 }
 
 /* ==========================================================================
@@ -1624,13 +1790,19 @@ function renderRagResults(res, primaryMode) {
                   : m.key === "hybrid_rrf"
                   ? h.rrf_score
                   : h.rerank_score ?? h.score;
+              const miniExtBadge =
+                h.extraction_method === "vlm_ocr"
+                  ? '<span class="pill pill-blue pill-xs">VLM OCR</span>'
+                  : h.extraction_method === "hybrid_pdf"
+                  ? '<span class="pill pill-blue pill-xs">Hybrid PDF</span>'
+                  : "";
               return `
                 <div class="compare-mini-hit">
                   <div class="compare-mini-top">
                     <span class="mono">#${idx + 1} · ${escapeHtml(formatScore(score, m.key === "hybrid_rrf" ? 4 : 3))}</span>
                     ${m.key === "hybrid_rerank" ? renderRankDeltaBadge(h.rank_delta) : ""}
                   </div>
-                  <div class="compare-mini-title">${escapeHtml(h.doc_title || h.doc_id)}</div>
+                  <div class="compare-mini-title">${escapeHtml(h.doc_title || h.doc_id)} ${miniExtBadge}</div>
                   <div class="compare-mini-loc">${escapeHtml(h.chunk_id || "")}${h.locator ? ` · ${escapeHtml(h.locator)}` : ""}</div>
                 </div>`;
             })
@@ -1664,6 +1836,12 @@ function renderRagResults(res, primaryMode) {
       const rankNum = h.rank_after_rerank || idx + 1;
       const excerpt = h.content || h.excerpt || h.text || "";
       const activeMode = res.mode || primaryMode;
+      const extractionBadge =
+        h.extraction_method === "vlm_ocr"
+          ? '<span class="pill pill-blue">VLM OCR</span>'
+          : h.extraction_method === "hybrid_pdf"
+          ? '<span class="pill pill-blue">Hybrid PDF</span>'
+          : "";
       return `
         <article class="rag-hit-card">
           <div class="rag-hit-top">
@@ -1672,6 +1850,7 @@ function renderRagResults(res, primaryMode) {
               ${renderRankDeltaBadge(h.rank_delta)}
               <span class="rag-hit-title">${escapeHtml(h.doc_title || h.doc_id || "Document")}</span>
               ${h.doc_type ? `<span class="pill pill-grey">${escapeHtml(h.doc_type)}</span>` : ""}
+              ${extractionBadge}
             </div>
             <div class="score-pills">
               <span class="score-chip${activeMode === "bm25" ? " is-highlight" : ""}">BM25 ${escapeHtml(formatScore(h.bm25_score, 3))}</span>
@@ -1716,16 +1895,140 @@ async function loadDocumentFacets() {
   }
 }
 
-async function loadDocuments() {
+function parseTagList(raw) {
+  const seen = new Set();
+  const tags = [];
+  for (const part of String(raw || "").split(",")) {
+    const clean = part.trim();
+    if (!clean) continue;
+    const key = clean.toUpperCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      tags.push(clean);
+    }
+  }
+  return tags;
+}
+
+function formatFileSize(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${Math.max(1, Math.round(n / 1024))} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function getFileRouteMeta(filename) {
+  const lower = String(filename || "").toLowerCase();
+  const dotIdx = lower.lastIndexOf(".");
+  const ext = dotIdx >= 0 ? lower.slice(dotIdx) : "";
+  if (IMAGE_FILE_EXTS.has(ext)) {
+    return { label: "Local VLM", cls: "pill-blue" };
+  }
+  if (ext === ".pdf") {
+    return { label: "Auto PDF", cls: "pill-violet" };
+  }
+  return { label: "Native Fast", cls: "pill-green" };
+}
+
+function renderExtractionBadge(method, ingestStatus = "indexed", { compact = true, alwaysShowPending = false } = {}) {
+  const sizeCls = compact ? " pill-xs" : "";
+  const m = String(method || "native_text").toLowerCase();
+  if (m === "vlm_ocr") {
+    return `<span class="pill pill-blue${sizeCls}">VLM OCR</span>`;
+  }
+  if (m === "hybrid_pdf") {
+    return `<span class="pill pill-blue${sizeCls}">Hybrid PDF</span>`;
+  }
+  if (m === "pending_vlm") {
+    if (!alwaysShowPending && String(ingestStatus || "indexed").toLowerCase() !== "indexed") {
+      return "";
+    }
+    return `<span class="pill pill-amber${sizeCls}">Pending VLM</span>`;
+  }
+  return `<span class="pill pill-subtle${sizeCls}">Native</span>`;
+}
+
+function renderTagSourceBadge(tagSource, controlTags, { compact = true } = {}) {
+  if (!Array.isArray(controlTags) || controlTags.length === 0) return "";
+  const sizeCls = compact ? " pill-xs" : "";
+  const src = String(tagSource || "").toLowerCase();
+  if (src === "manual") {
+    return `<span class="pill pill-green${sizeCls}">Manual</span>`;
+  }
+  if (src === "auto") {
+    return `<span class="pill pill-amber${sizeCls}">Auto</span>`;
+  }
+  if (src === "manual+auto") {
+    return `<span class="pill pill-blue${sizeCls}">Manual+Auto</span>`;
+  }
+  return "";
+}
+
+function renderIngestStatusBadge(status, { includeIndexed = false, compact = true } = {}) {
+  const sizeCls = compact ? " pill-xs" : "";
+  const st = String(status || "indexed").toLowerCase();
+  if (st === "indexed") {
+    return includeIndexed ? `<span class="pill pill-green${sizeCls}">Indexed</span>` : "";
+  }
+  if (st === "queued") {
+    return `<span class="pill pill-amber${sizeCls}">Queued</span>`;
+  }
+  if (st === "parsing_vlm") {
+    return `<span class="pill pill-blue${sizeCls} is-pulsing">Parsing VLM…</span>`;
+  }
+  if (st === "pending_vlm") {
+    return `<span class="pill pill-red${sizeCls}">Pending VLM</span>`;
+  }
+  if (st === "failed") {
+    return `<span class="pill pill-red${sizeCls}">Failed</span>`;
+  }
+  return `<span class="pill pill-grey${sizeCls}">${escapeHtml(st)}</span>`;
+}
+
+async function loadDocuments({ silent = false, refreshSelectedIfChanged = false, skipGpuTrigger = false } = {}) {
   try {
+    const prevSelected = state.rag.selectedDocId
+      ? state.rag.documents.find((d) => (d.id || d.doc_id) === state.rag.selectedDocId)
+      : null;
+
     const data = await apiFetch("/api/documents");
     const docs = Array.isArray(data) ? data : data.documents || data.items || [];
     state.rag.documents = docs;
     $("vault-doc-count").textContent = `${docs.length} doc${docs.length === 1 ? "" : "s"}`;
     renderDocumentList();
     loadDocumentFacets();
+
+    const hasActiveVisionDocs = docs.some(
+      (d) => d.ingest_status === "queued" || d.ingest_status === "parsing_vlm"
+    );
+    if (!skipGpuTrigger && hasActiveVisionDocs && state.gpu.pollTimer === null) {
+      state.gpu.vaultSyncActive = true;
+      state.gpu.wasBusy = true;
+      loadGpuStatus({ syncVault: false });
+    }
+
+    if (state.rag.selectedDocId) {
+      const nextSelected = docs.find((d) => (d.id || d.doc_id) === state.rag.selectedDocId);
+      const metaBar = $("vault-doc-meta-bar");
+      const editingMeta = Boolean(metaBar && document.activeElement && metaBar.contains(document.activeElement));
+
+      if (nextSelected && !editingMeta) {
+        renderVaultDocMetaBar(nextSelected);
+      }
+
+      const statusChanged =
+        prevSelected &&
+        nextSelected &&
+        (prevSelected.ingest_status !== nextSelected.ingest_status ||
+          Number(prevSelected.chunk_count ?? 0) !== Number(nextSelected.chunk_count ?? 0));
+      if (refreshSelectedIfChanged && statusChanged) {
+        loadDocumentChunks(state.rag.selectedDocId);
+      }
+    }
   } catch (err) {
-    $("vault-doc-list").innerHTML = `<div class="empty-compact">Failed to load documents: ${escapeHtml(err.message)}</div>`;
+    if (!silent) {
+      $("vault-doc-list").innerHTML = `<div class="empty-compact">Failed to load documents: ${escapeHtml(err.message)}</div>`;
+    }
   }
 }
 
@@ -1741,25 +2044,363 @@ function renderDocumentList() {
     .map((doc) => {
       const docId = doc.id || doc.doc_id;
       const isActive = docId === state.rag.selectedDocId;
+      const ingestStatus = doc.ingest_status || "indexed";
+      const statusPill = renderIngestStatusBadge(ingestStatus);
+      const extractionPill = renderExtractionBadge(doc.extraction_method, ingestStatus);
       const orgPill = doc.organization
-        ? `<span class="pill pill-blue">${escapeHtml(doc.organization)}</span>`
+        ? `<span class="pill pill-blue pill-xs">${escapeHtml(doc.organization)}</span>`
         : "";
-      const tagPills = (doc.control_tags || [])
-        .slice(0, 3)
-        .map((t) => `<span class="pill pill-violet mono">${escapeHtml(t)}</span>`)
+      const tags = Array.isArray(doc.control_tags) ? doc.control_tags : [];
+      const tagSourcePill = renderTagSourceBadge(doc.tag_source, tags);
+      const tagPills = tags
+        .slice(0, 4)
+        .map((t) => `<span class="pill pill-violet pill-xs mono">${escapeHtml(t)}</span>`)
         .join("");
+      const moreTagsPill =
+        tags.length > 4 ? `<span class="pill pill-grey pill-xs mono">+${escapeHtml(tags.length - 4)}</span>` : "";
+      const uploadedAt = doc.created_at ? formatDateTime(doc.created_at) : "";
+
       return `
         <button type="button" class="doc-item${isActive ? " is-active" : ""}" data-doc-id="${escapeHtml(docId)}">
-          <div class="doc-item-title">${escapeHtml(doc.title || doc.filename || docId)}</div>
-          <div class="doc-item-meta">
-            <span class="pill pill-grey">${escapeHtml(doc.doc_type || "doc")}</span>
-            ${orgPill}
-            ${tagPills}
-            <span class="mono">${escapeHtml(doc.chunk_count ?? 0)} chunks</span>
+          <div class="doc-item-top">
+            <div class="doc-item-title">${escapeHtml(doc.title || doc.filename || docId)}</div>
+            <span class="doc-item-chunks mono">${escapeHtml(doc.chunk_count ?? 0)} chunks</span>
           </div>
+          ${uploadedAt ? `<div class="doc-item-time mono">Uploaded ${escapeHtml(uploadedAt)}</div>` : ""}
+          <div class="doc-item-meta">
+            ${statusPill}
+            ${extractionPill}
+            <span class="pill pill-grey pill-xs">${escapeHtml(doc.doc_type || "doc")}</span>
+            ${orgPill}
+          </div>
+          ${
+            tags.length
+              ? `<div class="doc-item-tags">${tagSourcePill}${tagPills}${moreTagsPill}</div>`
+              : ""
+          }
         </button>`;
     })
     .join("");
+}
+
+function renderVaultDocMetaBar(doc) {
+  const bar = $("vault-doc-meta-bar");
+  if (!bar) return;
+  if (!doc) {
+    bar.hidden = true;
+    bar.innerHTML = "";
+    return;
+  }
+
+  const docId = doc.id || doc.doc_id;
+  const ingestStatus = String(doc.ingest_status || "indexed").toLowerCase();
+  const needsRetry = ingestStatus === "pending_vlm" || ingestStatus === "failed";
+  const tags = Array.isArray(doc.control_tags) ? doc.control_tags : [];
+  const extractionPill = renderExtractionBadge(doc.extraction_method, ingestStatus, {
+    compact: false,
+    alwaysShowPending: true,
+  });
+  const tagSourcePill =
+    renderTagSourceBadge(doc.tag_source, tags, { compact: false }) ||
+    '<span class="pill pill-subtle">Tag Source: None</span>';
+  const statusPill = renderIngestStatusBadge(ingestStatus, { includeIndexed: true, compact: false });
+  const extPill = doc.source_ext ? `<span class="pill pill-grey mono">${escapeHtml(doc.source_ext)}</span>` : "";
+  const uploadedPill = doc.created_at
+    ? `<span class="pill pill-subtle mono" title="${escapeHtml(doc.created_at)}">Uploaded ${escapeHtml(formatDateTime(doc.created_at))}</span>`
+    : "";
+
+  const retryBtnHtml = needsRetry
+    ? `<button type="button" class="btn btn-secondary btn-xs" id="btn-retry-vision" data-retry-vision-doc="${escapeHtml(docId)}">Retry Vision</button>`
+    : "";
+  const isSeededDoc = String(docId).startsWith("FIN-");
+  const deleteBtnHtml = isSeededDoc
+    ? ""
+    : `<button type="button" class="btn btn-danger-outline btn-xs" id="btn-delete-doc" data-delete-doc="${escapeHtml(docId)}">Delete Doc</button>`;
+  const errorBoxHtml =
+    needsRetry && doc.ingest_error
+      ? `<div class="vault-meta-error"><strong>Vision / Ingest Notice:</strong> ${escapeHtml(doc.ingest_error)}</div>`
+      : "";
+
+  bar.hidden = false;
+  bar.innerHTML = `
+    <div class="vault-meta-status-row">
+      <div class="vault-meta-badges">
+        ${statusPill}
+        ${extractionPill}
+        ${tagSourcePill}
+        ${extPill}
+        ${uploadedPill}
+      </div>
+      <div class="vault-meta-actions">
+        <button type="button" class="btn btn-secondary btn-xs" id="btn-view-raw-doc" data-view-raw-doc="${escapeHtml(docId)}">View Original</button>
+        ${retryBtnHtml}
+        ${deleteBtnHtml}
+      </div>
+    </div>
+    ${errorBoxHtml}
+    <form class="vault-meta-form" id="vault-meta-form" data-doc-id="${escapeHtml(docId)}">
+      <div class="vault-meta-field">
+        <label for="vault-meta-org">Organization</label>
+        <input type="text" id="vault-meta-org" class="input-text" value="${escapeHtml(doc.organization || "")}" placeholder="e.g. KiwiPay">
+      </div>
+      <div class="vault-meta-field">
+        <label for="vault-meta-tags">Control Tags (comma-separated)</label>
+        <input type="text" id="vault-meta-tags" class="input-text mono" value="${escapeHtml(tags.join(", "))}" placeholder="e.g. A.5.15, A.8.13">
+      </div>
+      <button type="submit" class="btn btn-primary btn-xs" id="btn-save-doc-meta">Save Tags</button>
+    </form>`;
+}
+
+async function deleteVaultDocument(docId, triggerBtn = null) {
+  if (!docId) return;
+  const doc = state.rag.documents.find((d) => (d.id || d.doc_id) === docId);
+  const label = (doc && (doc.title || doc.filename)) || docId;
+  const confirmed = window.confirm(
+    `Delete "${label}" (${docId}) and all its indexed chunks from the Knowledge Vault? Immutable Audit Ledger records will remain untouched.`
+  );
+  if (!confirmed) return;
+
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "Deleting…";
+  }
+  try {
+    const res = await apiFetch(`/api/documents/${encodeURIComponent(docId)}`, {
+      method: "DELETE",
+    });
+    if (state.rag.selectedDocId === docId) {
+      state.rag.selectedDocId = null;
+      $("vault-chunks-title").textContent = "Chunk Inspector";
+      $("vault-chunks-count").textContent = "Select a doc";
+      renderVaultDocMetaBar(null);
+      $("vault-chunk-list").innerHTML =
+        '<div class="empty-compact">Document deleted. Select another document on the left to inspect its chunks.</div>';
+    }
+    await loadDocuments({ silent: true });
+    refreshHealth();
+    const removedNote = res && res.file_removed ? " and removed original file" : "";
+    showToast(`Deleted ${label} (${res.chunks_deleted ?? 0} chunks${removedNote}).`, "success");
+  } catch (err) {
+    showToast(`Delete failed: ${err.message}`, "error");
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = "Delete Doc";
+    }
+  }
+}
+
+function closeRawDocumentViewer() {
+  const modal = $("raw-viewer-modal");
+  if (!modal) return;
+  modal.hidden = true;
+  const body = $("raw-viewer-body");
+  if (body) body.innerHTML = "";
+}
+
+async function openRawDocumentViewer(docId) {
+  if (!docId) return;
+  const modal = $("raw-viewer-modal");
+  const titleEl = $("raw-viewer-title");
+  const pillsEl = $("raw-viewer-pills");
+  const bodyEl = $("raw-viewer-body");
+  const openTabEl = $("raw-viewer-open-tab");
+  const downloadEl = $("raw-viewer-download");
+  if (!modal || !bodyEl) return;
+
+  const doc = state.rag.documents.find((d) => (d.id || d.doc_id) === docId) || {};
+  const rawUrl = `/api/documents/${encodeURIComponent(docId)}/raw`;
+  const downloadUrl = `${rawUrl}?download=1`;
+  const filename = doc.filename || doc.title || docId;
+  const ext = String(doc.source_ext || (filename.includes(".") ? `.${filename.split(".").pop()}` : "")).toLowerCase();
+  const sha = doc.sha256 ? String(doc.sha256).slice(0, 14) : "";
+  const uploadedAt = doc.created_at ? formatDateTime(doc.created_at) : "";
+  const hasRawFile = doc.has_raw_file === true;
+  const isImage = [".png", ".jpg", ".jpeg", ".webp"].includes(ext);
+  const isOffice = [".docx", ".xlsx", ".pptx"].includes(ext);
+  const isPdf = ext === ".pdf";
+
+  titleEl.textContent = `${doc.title || filename}`;
+  pillsEl.innerHTML = `
+    <span class="pill pill-grey mono">${escapeHtml(filename)}</span>
+    ${ext ? `<span class="pill pill-blue mono">${escapeHtml(ext)}</span>` : ""}
+    ${
+      hasRawFile
+        ? '<span class="pill pill-green">Original Archived</span>'
+        : '<span class="pill pill-amber">Reconstructed Text Only</span>'
+    }
+    ${uploadedAt ? `<span class="pill pill-subtle mono">${escapeHtml(uploadedAt)}</span>` : ""}
+    ${sha ? `<span class="pill pill-subtle mono">SHA-256: ${escapeHtml(sha)}…</span>` : ""}
+  `;
+  if (openTabEl) {
+    openTabEl.href = rawUrl;
+    openTabEl.hidden = !hasRawFile || isOffice;
+  }
+  if (downloadEl) {
+    downloadEl.href = downloadUrl;
+    downloadEl.textContent = hasRawFile ? "Download Original" : "Download Text";
+    downloadEl.setAttribute("download", hasRawFile ? filename : `${filename}.txt`);
+  }
+
+  bodyEl.innerHTML = '<div class="empty-compact">Loading original source…</div>';
+  modal.hidden = false;
+
+  const renderChunkFallback = async (warnMsg) => {
+    try {
+      const data = await apiFetch(`/api/documents/${encodeURIComponent(docId)}/chunks`);
+      const chunks = Array.isArray(data) ? data : data.chunks || data.items || [];
+      const combined = chunks.length
+        ? chunks.map((c) => `### [${c.locator || `chunk-${c.chunk_index}`}]\n${c.content || ""}`).join("\n\n")
+        : "(No indexed chunks available for this document yet.)";
+      bodyEl.innerHTML = `
+        <div class="raw-viewer-warn">${warnMsg}</div>
+        <pre class="raw-viewer-pre mono">${escapeHtml(combined)}</pre>`;
+    } catch (err) {
+      bodyEl.innerHTML = `<div class="raw-viewer-warn">${warnMsg}</div><div class="empty-compact">Preview unavailable: ${escapeHtml(err.message)}</div>`;
+    }
+  };
+
+  // Exception path: original file was not archived (pre-v1.3.1 upload, seeded FIN-* doc, or removed on disk).
+  if (!hasRawFile) {
+    const reason = String(docId).startsWith("FIN-")
+      ? "Built-in seeded demo document — displaying full reconstructed text from indexed chunks."
+      : "Original binary was not archived for this earlier upload (or is no longer on disk). Displaying reconstructed text from indexed chunks below. Re-upload this file if you need its original binary archived.";
+    await renderChunkFallback(reason);
+    return;
+  }
+
+  // Image files with archived binary: display original image inline with CSP-safe error fallback.
+  if (isImage) {
+    bodyEl.innerHTML = `
+      <div class="raw-viewer-note">
+        Viewing exact original uploaded image archived on disk. Compare directly against VLM OCR chunks to verify accuracy.
+      </div>
+      <div class="raw-viewer-img-wrap">
+        <img class="raw-viewer-img" id="raw-viewer-img-el" src="${escapeHtml(rawUrl)}" alt="${escapeHtml(filename)}">
+      </div>`;
+    const imgEl = $("raw-viewer-img-el");
+    if (imgEl) {
+      imgEl.addEventListener("error", () => {
+        renderChunkFallback(
+          "Original image could not be loaded (file missing or server restart required). Showing reconstructed chunks below."
+        );
+      });
+    }
+    return;
+  }
+
+  // PDF & Office binaries with archived original file: direct open/download + full extracted text preview.
+  if (isPdf || isOffice) {
+    const noteText = isPdf
+      ? "Original PDF archived on disk. Click <strong>Open in New Tab</strong> to inspect native PDF pages, or review extracted text below."
+      : "Original Office document archived on disk. Click <strong>Download Original</strong> to open in Excel / Word / PowerPoint, or review converted Markdown below.";
+    try {
+      const data = await apiFetch(`/api/documents/${encodeURIComponent(docId)}/chunks`);
+      const chunks = Array.isArray(data) ? data : data.chunks || data.items || [];
+      const combined = chunks.length
+        ? chunks.map((c) => `### [${c.locator || `chunk-${c.chunk_index}`}]\n${c.content || ""}`).join("\n\n")
+        : "(Document has no indexed text chunks yet — still queued or pending Vision OCR.)";
+      bodyEl.innerHTML = `
+        <div class="raw-viewer-note">${noteText}</div>
+        <pre class="raw-viewer-pre mono">${escapeHtml(combined)}</pre>`;
+    } catch (err) {
+      bodyEl.innerHTML = `<div class="raw-viewer-note">${noteText}</div><div class="empty-compact">Preview unavailable: ${escapeHtml(err.message)}</div>`;
+    }
+    return;
+  }
+
+  // Text / Markdown / CSV / JSON / Log with archived original file: fetch exact raw bytes.
+  try {
+    const resp = await fetch(rawUrl);
+    if (!resp.ok) {
+      await renderChunkFallback(
+        `Original source endpoint returned HTTP ${resp.status} (if you just updated code, restart the server). Showing reconstructed chunks below.`
+      );
+      return;
+    }
+    const sourceMode = resp.headers.get("X-Source-Mode") || "original";
+    const rawText = await resp.text();
+    const noteHtml =
+      sourceMode === "reconstructed"
+        ? '<div class="raw-viewer-warn">Original file not archived on disk — displaying reconstructed text from ordered chunks.</div>'
+        : '<div class="raw-viewer-note">Viewing exact raw source file archived on disk (unmodified original).</div>';
+    bodyEl.innerHTML = `${noteHtml}<pre class="raw-viewer-pre mono">${escapeHtml(rawText)}</pre>`;
+  } catch (err) {
+    await renderChunkFallback(`Could not fetch original source (${escapeHtml(err.message)}). Showing reconstructed chunks below.`);
+  }
+}
+
+async function retryDocumentVision(docId, triggerBtn = null) {
+  if (!docId) return;
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "Queuing…";
+  }
+  try {
+    const res = await apiFetch(`/api/documents/${encodeURIComponent(docId)}/retry-vision`, {
+      method: "POST",
+    });
+    if (res && res.document) {
+      const idx = state.rag.documents.findIndex((d) => (d.id || d.doc_id) === docId);
+      if (idx >= 0) {
+        state.rag.documents[idx] = res.document;
+        renderDocumentList();
+        if (state.rag.selectedDocId === docId) {
+          renderVaultDocMetaBar(res.document);
+        }
+      }
+    }
+    showToast("Re-queued document for local Vision model parsing.", "info");
+    state.gpu.vaultSyncActive = true;
+    state.gpu.wasBusy = true;
+    await loadDocuments({ silent: true, skipGpuTrigger: true });
+    loadGpuStatus({ syncVault: false });
+  } catch (err) {
+    showToast(`Retry Vision failed: ${err.message}`, "error");
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = "Retry Vision";
+    }
+  }
+}
+
+async function saveDocumentMetadata(docId) {
+  if (!docId) return;
+  const orgInput = $("vault-meta-org");
+  const tagsInput = $("vault-meta-tags");
+  const saveBtn = $("btn-save-doc-meta");
+  const organization = (orgInput && orgInput.value.trim()) || "";
+  const control_tags = parseTagList(tagsInput ? tagsInput.value : "");
+
+  if (saveBtn) {
+    saveBtn.disabled = true;
+    saveBtn.textContent = "Saving…";
+  }
+  try {
+    const res = await apiFetch(`/api/documents/${encodeURIComponent(docId)}/metadata`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ organization, control_tags }),
+    });
+    const updatedDoc = (res && res.document) || null;
+    if (updatedDoc) {
+      const idx = state.rag.documents.findIndex((d) => (d.id || d.doc_id) === docId);
+      if (idx >= 0) state.rag.documents[idx] = updatedDoc;
+      renderDocumentList();
+      renderVaultDocMetaBar(updatedDoc);
+    } else {
+      await loadDocuments({ silent: true, skipGpuTrigger: true });
+    }
+    loadDocumentFacets();
+    showToast("Saved document metadata & control tags.", "success");
+  } catch (err) {
+    showToast(`Failed to save metadata: ${err.message}`, "error");
+  } finally {
+    const btnNow = $("btn-save-doc-meta");
+    if (btnNow) {
+      btnNow.disabled = false;
+      btnNow.textContent = "Save Tags";
+    }
+  }
 }
 
 async function loadDocumentChunks(docId) {
@@ -1770,6 +2411,7 @@ async function loadDocumentChunks(docId) {
   const doc = state.rag.documents.find((d) => (d.id || d.doc_id) === docId);
   $("vault-chunks-title").textContent = doc ? doc.title || docId : docId;
   $("vault-chunks-count").textContent = "Loading…";
+  renderVaultDocMetaBar(doc || null);
   $("vault-chunk-list").innerHTML = '<div class="empty-compact">Loading chunks…</div>';
 
   try {
@@ -1778,7 +2420,16 @@ async function loadDocumentChunks(docId) {
     $("vault-chunks-count").textContent = `${chunks.length} chunk${chunks.length === 1 ? "" : "s"}`;
 
     if (!chunks.length) {
-      $("vault-chunk-list").innerHTML = '<div class="empty-compact">This document has no chunks.</div>';
+      const st = String((doc && doc.ingest_status) || "indexed").toLowerCase();
+      if (st === "queued" || st === "parsing_vlm") {
+        $("vault-chunk-list").innerHTML =
+          '<div class="empty-compact">Queued for local Vision model OCR… Chunks will appear automatically when parsing finishes.</div>';
+      } else if (st === "pending_vlm" || st === "failed") {
+        $("vault-chunk-list").innerHTML =
+          '<div class="empty-compact">No chunks indexed yet because Vision parsing did not complete. Click <strong>Retry Vision</strong> above to re-run.</div>';
+      } else {
+        $("vault-chunk-list").innerHTML = '<div class="empty-compact">This document has no chunks.</div>';
+      }
       return;
     }
 
@@ -1811,14 +2462,165 @@ function setUploadMode(mode) {
   $("upload-paste-wrap").hidden = state.rag.uploadMode !== "paste";
 }
 
-async function submitDocumentUpload(event) {
+function setSelectedUploadFiles(fileList) {
+  const files = Array.from(fileList || []);
+  state.rag.selectedFiles = files;
+  renderSelectedFiles();
+}
+
+function renderSelectedFiles() {
+  const listEl = $("upload-selected-files");
+  const labelEl = $("upload-file-label");
+  const files = state.rag.selectedFiles || [];
+
+  if (!files.length) {
+    if (listEl) {
+      listEl.hidden = true;
+      listEl.innerHTML = "";
+    }
+    if (labelEl) {
+      labelEl.textContent = "or click to browse one or multiple local evidence files";
+    }
+    return;
+  }
+
+  const totalBytes = files.reduce((acc, f) => acc + Number(f.size || 0), 0);
+  if (labelEl) {
+    labelEl.textContent = `${files.length} file${files.length === 1 ? "" : "s"} selected (${formatFileSize(totalBytes)} total) — click or drop to replace`;
+  }
+
+  if (listEl) {
+    listEl.hidden = false;
+    listEl.innerHTML = files
+      .map((f, idx) => {
+        const route = getFileRouteMeta(f.name);
+        return `
+          <div class="selected-file-row">
+            <div class="selected-file-info">
+              <span class="selected-file-name" title="${escapeHtml(f.name)}">${escapeHtml(f.name)}</span>
+              <span class="selected-file-size mono">${escapeHtml(formatFileSize(f.size))}</span>
+            </div>
+            <div class="selected-file-actions">
+              <span class="pill ${route.cls} pill-xs">${escapeHtml(route.label)}</span>
+              <button type="button" class="selected-file-remove" data-remove-file-idx="${idx}" title="Remove file" aria-label="Remove ${escapeHtml(f.name)}">×</button>
+            </div>
+          </div>`;
+      })
+      .join("");
+  }
+}
+
+async function loadControlCatalog() {
+  const chips = [];
+  const seen = new Set();
+
+  const pushChip = (code, tooltip, isFramework = false) => {
+    const clean = String(code || "").trim();
+    if (!clean) return;
+    const key = clean.toUpperCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    chips.push({ code: clean, tooltip: tooltip || clean, isFramework });
+  };
+
+  try {
+    const data = await apiFetch("/api/controls");
+    const items = (data && Array.isArray(data.items) && data.items) || (Array.isArray(data) ? data : []);
+    for (const item of items) {
+      const code = item.control_code || item.code || item.id;
+      const tip = [item.domain, item.title].filter(Boolean).join(" — ");
+      pushChip(code, tip, false);
+    }
+    state.rag.controlsLoaded = true;
+  } catch {
+    // Fallback to standard built-in control codes if offline.
+  }
+
+  if (chips.length === 0) {
+    for (const code of FALLBACK_CONTROL_CODES) {
+      pushChip(code, `Control ${code}`, false);
+    }
+  }
+
+  for (const fw of FRAMEWORK_CONTROL_CHIPS) {
+    pushChip(fw, `Framework tag: ${fw}`, true);
+  }
+
+  state.rag.controls = chips;
+  renderUploadControlChips();
+}
+
+function renderUploadControlChips() {
+  const container = $("upload-control-chips");
+  if (!container) return;
+  const controls = state.rag.controls || [];
+  if (!controls.length) {
+    container.innerHTML = "";
+    return;
+  }
+
+  container.innerHTML = controls
+    .map(
+      (c) =>
+        `<button type="button" class="tag-chip${c.isFramework ? " is-framework" : ""}" data-tag-chip="${escapeHtml(c.code)}" aria-pressed="false" title="${escapeHtml(c.tooltip)}">${escapeHtml(c.code)}</button>`
+    )
+    .join("");
+  syncUploadControlChips();
+}
+
+function syncUploadControlChips() {
+  const input = $("upload-control-tags");
+  const container = $("upload-control-chips");
+  const modeSel = $("upload-tag-mode");
+  const hintEl = $("upload-tag-mode-hint");
+
+  const activeSet = new Set(parseTagList(input ? input.value : "").map((t) => t.toUpperCase()));
+  if (container) {
+    container.querySelectorAll(".tag-chip[data-tag-chip]").forEach((btn) => {
+      const active = activeSet.has(String(btn.dataset.tagChip || "").toUpperCase());
+      btn.classList.toggle("is-active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+    const modeVal = (modeSel && modeSel.value) || "auto_if_blank";
+    container.classList.toggle("is-muted", modeVal === "auto");
+  }
+
+  if (hintEl && modeSel) {
+    const hints = {
+      auto_if_blank: "Click chips below or type tags; blank auto-detects",
+      manual: "Only the tags above will be applied",
+      auto: "Manual tags ignored; controls will be auto-detected",
+      merge: "Selected tags will merge with auto-detected controls",
+    };
+    hintEl.textContent = hints[modeSel.value] || hints.auto_if_blank;
+  }
+}
+
+function toggleUploadControlTag(code) {
+  const input = $("upload-control-tags");
+  if (!input || !code) return;
+  const current = parseTagList(input.value);
+  const targetKey = code.toUpperCase();
+  const existsIdx = current.findIndex((t) => t.toUpperCase() === targetKey);
+  if (existsIdx >= 0) {
+    current.splice(existsIdx, 1);
+  } else {
+    current.push(code);
+  }
+  input.value = current.join(", ");
+  syncUploadControlChips();
+}
+
+async function handleUploadSubmit(event) {
   event.preventDefault();
+  const resultWrap = $("upload-result");
   const statusEl = $("upload-status");
   const btn = $("btn-upload-doc");
   const title = $("upload-title").value.trim();
   const docType = $("upload-doc-type").value;
   const organization = ($("upload-org") && $("upload-org").value.trim()) || "";
   const controlTags = ($("upload-control-tags") && $("upload-control-tags").value.trim()) || "";
+  const tagMode = ($("upload-tag-mode") && $("upload-tag-mode").value) || "auto_if_blank";
   const chunkSize = Number($("upload-chunk-size").value) || 450;
   const chunkOverlap = Number($("upload-chunk-overlap").value) || 80;
   const chunkStrategy = ($("upload-chunk-strategy") && $("upload-chunk-strategy").value) || "sentence";
@@ -1827,12 +2629,17 @@ async function submitDocumentUpload(event) {
 
   if (state.rag.uploadMode === "file") {
     const fileInput = $("upload-file");
-    const file = state.rag.selectedFile || (fileInput.files && fileInput.files[0]);
-    if (!file) {
-      showToast("Please choose a .pdf, .md, or .txt file to upload.", "warn");
+    const files =
+      state.rag.selectedFiles.length > 0
+        ? state.rag.selectedFiles
+        : Array.from((fileInput && fileInput.files) || []);
+    if (!files.length) {
+      showToast("Please choose one or more evidence files to upload.", "warn");
       return;
     }
-    formData.append("file", file, file.name);
+    for (const file of files) {
+      formData.append("files", file, file.name);
+    }
     if (title) formData.append("title", title);
   } else {
     const pasted = $("upload-paste-text").value.trim();
@@ -1840,9 +2647,6 @@ async function submitDocumentUpload(event) {
       showToast("Please paste Markdown or policy text to ingest.", "warn");
       return;
     }
-    const slug = (title || "pasted-evidence").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "evidence";
-    const virtualFile = new File([pasted], `${slug}.md`, { type: "text/markdown" });
-    formData.append("file", virtualFile, `${slug}.md`);
     formData.append("title", title || "Pasted Markdown Evidence");
     formData.append("content", pasted);
   }
@@ -1850,51 +2654,135 @@ async function submitDocumentUpload(event) {
   formData.append("doc_type", docType);
   if (organization) formData.append("organization", organization);
   if (controlTags) formData.append("control_tags", controlTags);
+  formData.append("tag_mode", tagMode);
   formData.append("chunk_size", String(chunkSize));
   formData.append("chunk_overlap", String(chunkOverlap));
   formData.append("chunk_strategy", chunkStrategy);
 
   btn.disabled = true;
   btn.textContent = "Ingesting & Indexing…";
-  statusEl.hidden = true;
+  if (resultWrap) resultWrap.hidden = true;
 
   try {
     const res = await apiFetch("/api/documents/upload", {
       method: "POST",
       body: formData,
     });
-    const doc = res.document || res;
-    const docId = doc.id || doc.doc_id || "indexed";
-    const chunksCount = doc.chunk_count ?? res.chunk_count ?? "?";
-    const isDuplicate = Boolean(res.duplicate || doc.duplicate);
 
-    if (isDuplicate) {
-      const shaShort = doc.sha256 ? String(doc.sha256).slice(0, 12) : "";
-      statusEl.className = "upload-status alert-warn";
-      statusEl.innerHTML = `<strong>Duplicate Skipped (SHA-256 Match):</strong> Identical file already indexed as ${escapeHtml(doc.title || docId)} (<span class="mono">${escapeHtml(docId)}</span>${shaShort ? ` · SHA-256 ${escapeHtml(shaShort)}` : ""} · ${escapeHtml(chunksCount)} chunks).`;
-      statusEl.hidden = false;
-      showToast(`Duplicate file skipped — already indexed as ${docId}.`, "warn");
-    } else {
-      statusEl.className = "upload-status alert-success";
-      statusEl.innerHTML = `<strong>Indexed successfully:</strong> ${escapeHtml(doc.title || docId)} (<span class="mono">${escapeHtml(docId)}</span> · ${escapeHtml(chunksCount)} chunks).`;
-      statusEl.hidden = false;
-      showToast(`Document indexed (${chunksCount} chunks).`, "success");
+    const results =
+      Array.isArray(res.results) && res.results.length
+        ? res.results
+        : [
+            {
+              document: res.document || res,
+              chunks_created: res.chunks_created ?? (res.document && res.document.chunk_count) ?? res.chunk_count ?? 0,
+              duplicate: Boolean(res.duplicate || (res.document && res.document.duplicate)),
+              queued_for_vision: Boolean(res.queued_for_vision),
+              message: res.message || "",
+            },
+          ];
+
+    const queuedItems = results.filter((r) => Boolean(r.queued_for_vision));
+    const dupItems = results.filter((r) => Boolean(r.duplicate));
+    const indexedItems = results.filter((r) => !r.duplicate && !r.queued_for_vision);
+
+    const summaryParts = [];
+    if (indexedItems.length > 0) {
+      summaryParts.push(`${indexedItems.length} indexed immediately`);
+    }
+    if (queuedItems.length > 0) {
+      summaryParts.push(`${queuedItems.length} queued for local VLM micro-batch`);
+    }
+    if (dupItems.length > 0) {
+      summaryParts.push(`${dupItems.length} duplicate${dupItems.length === 1 ? "" : "s"} skipped`);
+    }
+    const summaryText = summaryParts.join(" · ") || "Upload processed";
+
+    const itemsHtml = results
+      .map((r) => {
+        const doc = r.document || {};
+        const docId = doc.id || doc.doc_id || "";
+        const docTitle = doc.title || doc.filename || docId || "Evidence";
+        const tags = Array.isArray(doc.control_tags) ? doc.control_tags : [];
+        const tagSrcPill = renderTagSourceBadge(doc.tag_source, tags);
+        const tagPillsHtml = tags.length
+          ? tags.map((t) => `<span class="pill pill-violet pill-xs mono">${escapeHtml(t)}</span>`).join("")
+          : '<span class="muted-sm">No control tags</span>';
+
+        let itemBadge = `<span class="pill pill-green pill-xs">Indexed · ${escapeHtml(r.chunks_created ?? doc.chunk_count ?? 0)} chunks</span>`;
+        if (r.duplicate) {
+          itemBadge = '<span class="pill pill-amber pill-xs">Duplicate Skipped</span>';
+        } else if (r.queued_for_vision) {
+          itemBadge = '<span class="pill pill-blue pill-xs">Queued for Local VLM</span>';
+        }
+
+        return `
+          <div class="upload-result-item">
+            <div class="upload-result-head">
+              <span class="upload-result-title">${escapeHtml(docTitle)}</span>
+              ${itemBadge}
+            </div>
+            <div class="upload-result-tags">
+              ${tagSrcPill}
+              ${tagPillsHtml}
+            </div>
+            ${r.message ? `<div class="muted-sm">${escapeHtml(r.message)}</div>` : ""}
+          </div>`;
+      })
+      .join("");
+
+    let alertCls = "alert-success";
+    if (dupItems.length === results.length) {
+      alertCls = "alert-warn";
+    } else if (queuedItems.length > 0 && indexedItems.length === 0) {
+      alertCls = "alert-info";
     }
 
-    state.rag.selectedFile = null;
+    if (resultWrap) {
+      resultWrap.className = `upload-status ${alertCls}`;
+      resultWrap.hidden = false;
+    }
+    if (statusEl) {
+      statusEl.innerHTML = `
+        <div class="upload-result-summary">${escapeHtml(summaryText)}</div>
+        <div class="upload-result-list">${itemsHtml}</div>`;
+    }
+
+    if (queuedItems.length > 0) {
+      showToast(summaryText, "info");
+    } else if (dupItems.length === results.length) {
+      showToast(summaryText, "warn");
+    } else {
+      showToast(summaryText, "success");
+    }
+
+    state.rag.selectedFiles = [];
     $("upload-file").value = "";
-    $("upload-file-label").textContent = "or click to browse local evidence files";
+    renderSelectedFiles();
     $("upload-paste-text").value = "";
 
-    await loadDocuments();
-    if (docId && docId !== "indexed") {
-      loadDocumentChunks(docId);
+    const firstDoc = (results[0] && results[0].document) || res.document || null;
+    const firstDocId = firstDoc && (firstDoc.id || firstDoc.doc_id);
+
+    await loadDocuments({ skipGpuTrigger: true });
+    if (firstDocId) {
+      loadDocumentChunks(firstDocId);
     }
     refreshHealth();
+
+    if (queuedItems.length > 0) {
+      state.gpu.vaultSyncActive = true;
+      state.gpu.wasBusy = true;
+      loadGpuStatus({ syncVault: false });
+    }
   } catch (err) {
-    statusEl.className = "upload-status alert-error";
-    statusEl.textContent = `Upload failed: ${err.message}`;
-    statusEl.hidden = false;
+    if (resultWrap) {
+      resultWrap.className = "upload-status alert-error";
+      resultWrap.hidden = false;
+    }
+    if (statusEl) {
+      statusEl.textContent = `Upload failed: ${err.message}`;
+    }
     showToast(`Upload failed: ${err.message}`, "error");
   } finally {
     btn.disabled = false;
@@ -2315,7 +3203,10 @@ async function loadAuditDecisions() {
         const actCls = act === "none_compliant" ? "pill-green" : act === "remediate_conflict" ? "pill-red" : "pill-amber";
         return `
           <tr>
-            <td class="mono">${escapeHtml(d.id || "")}</td>
+            <td class="mono">
+              <div>${escapeHtml(d.id || "")}</div>
+              ${d.created_at ? `<div class="trace-item-time">${escapeHtml(formatDateTime(d.created_at))}</div>` : ""}
+            </td>
             <td class="mono">${escapeHtml(d.control_code || "")}</td>
             <td>${postureCell}</td>
             <td><span class="pill ${actCls}">${escapeHtml(formatActionLabel(act))}</span></td>
@@ -2381,6 +3272,7 @@ function renderTracesList() {
   listEl.innerHTML = items
     .map((tr) => {
       const active = tr.trace_id === state.traces.selectedTraceId;
+      const traceTs = tr.created_at ? formatDateTime(tr.created_at, { withSeconds: true }) : "";
       return `
         <button type="button" class="trace-item${active ? " is-active" : ""}" data-trace-id="${escapeHtml(tr.trace_id)}">
           <div class="trace-item-top">
@@ -2390,7 +3282,7 @@ function renderTracesList() {
           <div class="trace-item-name">${escapeHtml(tr.query || tr.thread_id || "Trace")}</div>
           <div class="trace-item-meta">
             <span>${escapeHtml(formatMs(tr.latency_ms))} · ${escapeHtml(formatNum(tr.total_tokens))} tok</span>
-            <span>${escapeHtml(formatCost(tr.estimated_cost_usd))}</span>
+            <span class="trace-item-time mono">${escapeHtml(traceTs || formatCost(tr.estimated_cost_usd))}</span>
           </div>
         </button>`;
     })
@@ -2494,6 +3386,7 @@ function renderSelectedTrace() {
           <div class="card-title">${escapeHtml(trace.query || trace.trace_id)}</div>
           <div class="citation-meta">
             <span>${escapeHtml(trace.trace_id)}</span>
+            ${trace.created_at ? `<span>· ${escapeHtml(formatDateTime(trace.created_at, { withSeconds: true }))}</span>` : ""}
             <span>· thread=${escapeHtml(trace.thread_id || "—")}</span>
             <span>· prompt=${escapeHtml(trace.prompt_version || "—")}</span>
             <span>· model=${escapeHtml(trace.model || "—")}</span>
@@ -2800,7 +3693,10 @@ function bindEvents() {
     });
   });
 
-  $("btn-refresh-health").addEventListener("click", refreshHealth);
+  $("btn-refresh-health").addEventListener("click", () => {
+    refreshHealth();
+    loadGpuStatus();
+  });
 
   // Tab 1: Agent Studio
   document.querySelectorAll(".chip-btn[data-scenario]").forEach((btn) => {
@@ -2858,7 +3754,7 @@ function bindEvents() {
   });
 
   $("rag-search-form").addEventListener("submit", runRagSearch);
-  $("btn-refresh-docs").addEventListener("click", loadDocuments);
+  $("btn-refresh-docs").addEventListener("click", () => loadDocuments());
   const btnReindex = $("btn-rag-reindex");
   if (btnReindex) btnReindex.addEventListener("click", reindexVaultEmbeddings);
 
@@ -2868,6 +3764,46 @@ function bindEvents() {
     loadDocumentChunks(btn.dataset.docId);
   });
 
+  const metaBar = $("vault-doc-meta-bar");
+  if (metaBar) {
+    metaBar.addEventListener("click", (e) => {
+      const viewBtn = e.target.closest("[data-view-raw-doc]");
+      if (viewBtn) {
+        openRawDocumentViewer(viewBtn.dataset.viewRawDoc);
+        return;
+      }
+      const deleteBtn = e.target.closest("[data-delete-doc]");
+      if (deleteBtn) {
+        deleteVaultDocument(deleteBtn.dataset.deleteDoc, deleteBtn);
+        return;
+      }
+      const retryBtn = e.target.closest("[data-retry-vision-doc]");
+      if (retryBtn) {
+        retryDocumentVision(retryBtn.dataset.retryVisionDoc, retryBtn);
+      }
+    });
+    metaBar.addEventListener("submit", (e) => {
+      const form = e.target.closest("#vault-meta-form");
+      if (!form) return;
+      e.preventDefault();
+      saveDocumentMetadata(form.dataset.docId);
+    });
+  }
+
+  const rawModal = $("raw-viewer-modal");
+  const closeRawBtn = $("btn-close-raw-viewer");
+  if (closeRawBtn) closeRawBtn.addEventListener("click", closeRawDocumentViewer);
+  if (rawModal) {
+    rawModal.addEventListener("click", (e) => {
+      if (e.target === rawModal) closeRawDocumentViewer();
+    });
+  }
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && rawModal && !rawModal.hidden) {
+      closeRawDocumentViewer();
+    }
+  });
+
   document.querySelectorAll(".seg-tab[data-upload-mode]").forEach((btn) => {
     btn.addEventListener("click", () => setUploadMode(btn.dataset.uploadMode));
   });
@@ -2875,12 +3811,23 @@ function bindEvents() {
   const fileInput = $("upload-file");
   const dropzone = $("upload-dropzone");
   fileInput.addEventListener("change", () => {
-    const f = fileInput.files && fileInput.files[0];
-    state.rag.selectedFile = f || null;
-    $("upload-file-label").textContent = f
-      ? `Selected: ${f.name} (${Math.max(1, Math.round(f.size / 1024))} KB)`
-      : "or click to browse local evidence files";
+    setSelectedUploadFiles(fileInput.files);
   });
+
+  const selectedFilesEl = $("upload-selected-files");
+  if (selectedFilesEl) {
+    selectedFilesEl.addEventListener("click", (e) => {
+      const rmBtn = e.target.closest("[data-remove-file-idx]");
+      if (!rmBtn) return;
+      const idx = Number(rmBtn.dataset.removeFileIdx);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= state.rag.selectedFiles.length) return;
+      state.rag.selectedFiles.splice(idx, 1);
+      if (!state.rag.selectedFiles.length) {
+        fileInput.value = "";
+      }
+      renderSelectedFiles();
+    });
+  }
 
   dropzone.addEventListener("dragover", (e) => {
     e.preventDefault();
@@ -2892,14 +3839,32 @@ function bindEvents() {
   dropzone.addEventListener("drop", (e) => {
     e.preventDefault();
     dropzone.classList.remove("is-dragover");
-    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-    if (f) {
-      state.rag.selectedFile = f;
-      $("upload-file-label").textContent = `Dropped: ${f.name} (${Math.max(1, Math.round(f.size / 1024))} KB)`;
+    const files = e.dataTransfer && e.dataTransfer.files;
+    if (files && files.length) {
+      setSelectedUploadFiles(files);
     }
   });
 
-  $("upload-form").addEventListener("submit", submitDocumentUpload);
+  const controlChipsEl = $("upload-control-chips");
+  if (controlChipsEl) {
+    controlChipsEl.addEventListener("click", (e) => {
+      const chip = e.target.closest(".tag-chip[data-tag-chip]");
+      if (!chip) return;
+      toggleUploadControlTag(chip.dataset.tagChip);
+    });
+  }
+
+  const controlTagsInput = $("upload-control-tags");
+  if (controlTagsInput) {
+    controlTagsInput.addEventListener("input", syncUploadControlChips);
+  }
+
+  const tagModeSel = $("upload-tag-mode");
+  if (tagModeSel) {
+    tagModeSel.addEventListener("change", syncUploadControlChips);
+  }
+
+  $("upload-form").addEventListener("submit", handleUploadSubmit);
 
   // Tab 3: Golden Eval & Bad Cases
   $("btn-run-eval").addEventListener("click", runGoldenEval);
@@ -2950,6 +3915,8 @@ function init() {
   updateHeaderThreadPill();
   renderMcpToolArgsForm("search_evidence");
   refreshHealth();
+  loadGpuStatus();
+  loadControlCatalog();
   refreshThreads({ autoOpenPaused: true });
   loadDocumentFacets();
 }

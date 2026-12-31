@@ -29,6 +29,11 @@ def parse_args() -> argparse.Namespace:
         help="Ollama model name when --llm ollama (default: qwen3:8b-q4_K_M)",
     )
     parser.add_argument(
+        "--vision-model",
+        default=os.environ.get("OLLAMA_VISION_MODEL", "qwen3.5:4b"),
+        help="Ollama Vision model for screenshots & scanned PDFs (default: qwen3.5:4b)",
+    )
+    parser.add_argument(
         "--embed",
         choices=("hash", "ollama"),
         default=os.environ.get("EMBEDDING_PROVIDER", "hash"),
@@ -57,6 +62,7 @@ def main() -> None:
     args = parse_args()
     os.environ["LLM_PROVIDER"] = args.llm
     os.environ["OLLAMA_MODEL"] = args.ollama_model
+    os.environ["OLLAMA_VISION_MODEL"] = args.vision_model
     os.environ["EMBEDDING_PROVIDER"] = args.embed
     os.environ["OLLAMA_EMBED_MODEL"] = args.embed_model
 
@@ -66,6 +72,7 @@ def main() -> None:
     cfg = Settings(
         llm_provider=args.llm,
         ollama_model=args.ollama_model,
+        ollama_vision_model=args.vision_model,
         embedding_provider=args.embed,
         ollama_embed_model=args.embed_model,
     )
@@ -80,6 +87,7 @@ def main() -> None:
     print(f"  Swagger OpenAPI : {url}api/docs")
     print(f"  MCP JSON-RPC    : {url}mcp")
     print(f"  LLM Provider    : {cfg.llm_provider} ({cfg.effective_model})")
+    print(f"  Vision Model    : {cfg.ollama_vision_model}")
     rag_eng = app.state.rag
     print(f"  Embedding Model : {rag_eng.active_embedding_model} ({rag_eng.embedding_dim}d)")
     print(f"  SQLite DB       : {cfg.sqlite_path}")

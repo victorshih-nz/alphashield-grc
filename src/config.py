@@ -48,8 +48,10 @@ class Settings(BaseSettings):
     pdf_vlm_min_chars_per_page: int = Field(default=80, ge=0, le=2000)
     uploads_dir: str = "data/uploads"
 
-    # Local-first SQLite persistence (WAL-enabled); auto-creates parent directory.
+    # Local-first SQLite persistence (default zero-setup) OR PostgreSQL 17 + pgvector.
+    # Set DATABASE_URL=postgresql://user:pass@host:5432/dbname to activate PostgreSQL mode.
     sqlite_path: str = "data/alphashield_mvp.db"
+    database_url: SecretStr | None = None
 
     # Optional external services (gracefully bypassed when unset).
     redis_url: str | None = None
@@ -65,9 +67,28 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _ensure_storage_dir(self) -> Settings:
-        if self.sqlite_path != ":memory:":
+        if self.db_backend == "sqlite" and self.sqlite_path != ":memory:":
             Path(self.sqlite_path).parent.mkdir(parents=True, exist_ok=True)
         return self
+
+    @property
+    def db_backend(self) -> Literal["sqlite", "postgresql"]:
+        """Select PostgreSQL when DATABASE_URL is configured; otherwise default to SQLite."""
+        url = self.database_url_value()
+        if url and url.lower().startswith(("postgresql://", "postgres://")):
+            return "postgresql"
+        return "sqlite"
+
+    def database_url_value(self) -> str | None:
+        raw = self.database_url.get_secret_value().strip() if self.database_url else ""
+        return raw or None
+
+    @property
+    def database_label(self) -> str:
+        """Safe non-secret label for startup logs and telemetry."""
+        if self.db_backend == "postgresql":
+            return "postgresql (pgvector + PostgresSaver)"
+        return f"sqlite ({self.sqlite_path})"
 
     @property
     def effective_model(self) -> str:

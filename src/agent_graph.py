@@ -145,7 +145,7 @@ class AuditState(TypedDict):
 
 
 class AuditAgentRuntime:
-    """Compiled LangGraph workflow backed by SQLite checkpointing, MCP tools, and TraceRecorder."""
+    """Compiled LangGraph workflow backed by SqliteSaver or PostgresSaver checkpointing."""
 
     def __init__(
         self,
@@ -163,19 +163,42 @@ class AuditAgentRuntime:
         self.llm = llm_client
         self.ctx = context_manager
         self.tracer = tracer
+        self._cp_conn: Any | None = None
+        self._pg_cp_pool: Any | None = None
 
-        cp_path = settings.checkpoint_sqlite_path
-        if cp_path != ":memory:":
-            Path(cp_path).parent.mkdir(parents=True, exist_ok=True)
-        self._cp_conn = sqlite3.connect(cp_path, check_same_thread=False)
-        if cp_path != ":memory:":
-            self._cp_conn.execute("PRAGMA journal_mode=WAL;")
-        self._checkpointer = SqliteSaver(self._cp_conn)
-        self._checkpointer.setup()
+        pg_url = settings.database_url_value()
+        if settings.db_backend == "postgresql" and pg_url:
+            from langgraph.checkpoint.postgres import PostgresSaver
+            from psycopg.rows import dict_row
+            from psycopg_pool import ConnectionPool
+
+            self._pg_cp_pool = ConnectionPool(
+                conninfo=pg_url,
+                min_size=1,
+                max_size=6,
+                kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+                open=True,
+            )
+            self._checkpointer: Any = PostgresSaver(self._pg_cp_pool)
+            self._checkpointer.setup()
+            self.checkpointer_name = "PostgresSaver"
+        else:
+            cp_path = settings.checkpoint_sqlite_path
+            if cp_path != ":memory:":
+                Path(cp_path).parent.mkdir(parents=True, exist_ok=True)
+            self._cp_conn = sqlite3.connect(cp_path, check_same_thread=False)
+            if cp_path != ":memory:":
+                self._cp_conn.execute("PRAGMA journal_mode=WAL;")
+            self._checkpointer = SqliteSaver(self._cp_conn)
+            self._checkpointer.setup()
+            self.checkpointer_name = "SqliteSaver"
         self.graph = self._build_graph()
 
     def close(self) -> None:
-        self._cp_conn.close()
+        if self._cp_conn is not None:
+            self._cp_conn.close()
+        if self._pg_cp_pool is not None:
+            self._pg_cp_pool.close()
 
     def _build_graph(self) -> Any:
         builder = StateGraph(AuditState)

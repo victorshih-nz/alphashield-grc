@@ -142,6 +142,10 @@ CREATE TABLE IF NOT EXISTS eval_runs (
 class Database:
     """Thread-safe SQLite repository with WAL concurrency and FTS5 BM25 support."""
 
+    backend_name = "sqlite"
+    vector_engine = "numpy-json"
+    immutability_enforced = "app-layer"
+
     def __init__(self, sqlite_path: str = "data/alphashield_mvp.db") -> None:
         self.sqlite_path = sqlite_path
         if sqlite_path != ":memory:":
@@ -990,3 +994,13 @@ class Database:
                 "controls": int(q("SELECT COUNT(*) FROM controls").fetchone()[0]),
                 "traces": int(q("SELECT COUNT(*) FROM traces").fetchone()[0]),
             }
+
+
+def create_database(settings: Any) -> Any:
+    """Instantiate PostgreSQL (pgvector) when DATABASE_URL is configured; else SQLite."""
+    db_url = settings.database_url_value() if hasattr(settings, "database_url_value") else None
+    if db_url and db_url.lower().startswith(("postgresql://", "postgres://")):
+        from src.db_postgres import PostgresDatabase
+
+        return PostgresDatabase(db_url)
+    return Database(getattr(settings, "sqlite_path", "data/alphashield_mvp.db"))

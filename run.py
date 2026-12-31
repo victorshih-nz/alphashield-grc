@@ -45,6 +45,11 @@ def parse_args() -> argparse.Namespace:
         help="Ollama embedding model when --embed ollama (default: nomic-embed-text)",
     )
     parser.add_argument(
+        "--db-url",
+        default=os.environ.get("DATABASE_URL", ""),
+        help="PostgreSQL URL (pgvector) to override default SQLite backend",
+    )
+    parser.add_argument(
         "--no-seed",
         action="store_true",
         help="Start with an empty database instead of auto-seeding synthetic FinTech corpus",
@@ -65,23 +70,28 @@ def main() -> None:
     os.environ["OLLAMA_VISION_MODEL"] = args.vision_model
     os.environ["EMBEDDING_PROVIDER"] = args.embed
     os.environ["OLLAMA_EMBED_MODEL"] = args.embed_model
+    if args.db_url:
+        os.environ["DATABASE_URL"] = args.db_url
 
     from src.api import create_app
     from src.config import Settings
 
-    cfg = Settings(
-        llm_provider=args.llm,
-        ollama_model=args.ollama_model,
-        ollama_vision_model=args.vision_model,
-        embedding_provider=args.embed,
-        ollama_embed_model=args.embed_model,
-    )
+    cfg_kwargs = {
+        "llm_provider": args.llm,
+        "ollama_model": args.ollama_model,
+        "ollama_vision_model": args.vision_model,
+        "embedding_provider": args.embed,
+        "ollama_embed_model": args.embed_model,
+    }
+    if args.db_url:
+        cfg_kwargs["database_url"] = args.db_url
+    cfg = Settings(**cfg_kwargs)
     app = create_app(settings=cfg, auto_seed=not args.no_seed)
     counts = app.state.db.counts()
 
     url = f"http://{args.host}:{args.port}/"
     print("=" * 74)
-    print("  AlphaShield GRC — AI Agent MVP (LangGraph + MCP + Hybrid/Rerank RAG)")
+    print("  AlphaShield GRC — AI Agent Studio (LangGraph + MCP + Hybrid/Rerank RAG)")
     print("=" * 74)
     print(f"  Audit Studio UI : {url}")
     print(f"  Swagger OpenAPI : {url}api/docs")
@@ -90,7 +100,7 @@ def main() -> None:
     print(f"  Vision Model    : {cfg.ollama_vision_model}")
     rag_eng = app.state.rag
     print(f"  Embedding Model : {rag_eng.active_embedding_model} ({rag_eng.embedding_dim}d)")
-    print(f"  SQLite DB       : {cfg.sqlite_path}")
+    print(f"  Database        : {cfg.database_label}")
     print(
         f"  Indexed Corpus  : {counts['documents']} docs · "
         f"{counts['chunks']} chunks · {counts['controls']} controls"

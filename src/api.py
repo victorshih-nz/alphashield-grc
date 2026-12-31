@@ -32,7 +32,7 @@ from pydantic import BaseModel, Field
 from src.agent_graph import AuditAgentRuntime
 from src.config import Settings
 from src.context import ContextManager
-from src.db import Database
+from src.db import create_database
 from src.eval_harness import run_golden_eval
 from src.gpu_manager import GPUModelManager
 from src.ingestion import ALLOWED_UPLOAD_EXTS, VALID_TAG_MODES, IngestionService, VisionFn
@@ -229,7 +229,7 @@ def create_app(
     vision_fn: VisionFn | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
-    db = Database(cfg.sqlite_path)
+    db = create_database(cfg)
     rag = RAGEngine(
         db,
         embedding_provider=cfg.embedding_provider,
@@ -341,8 +341,11 @@ def create_app(
             "embedding_model": rag.active_embedding_model,
             "embedding_dim": rag.embedding_dim,
             "chunk_strategy": rag.default_chunk_strategy,
-            "sqlite_path": cfg.sqlite_path,
-            "langgraph_checkpointer": "SqliteSaver",
+            "sqlite_path": cfg.sqlite_path if cfg.db_backend == "sqlite" else "",
+            "db_backend": getattr(db, "backend_name", cfg.db_backend),
+            "vector_engine": getattr(db, "vector_engine", "numpy-json"),
+            "ledger_immutability": getattr(db, "immutability_enforced", "app-layer"),
+            "langgraph_checkpointer": getattr(runtime, "checkpointer_name", "SqliteSaver"),
             "redis_enabled": limiter.redis_enabled,
             "langfuse_enabled": bool(cfg.langfuse_public_key and cfg.langfuse_secret_key_value()),
             "documents_count": counts["documents"],

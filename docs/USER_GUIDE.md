@@ -33,6 +33,27 @@ Runs 100% locally on an 8 GB GPU (benchmarked on NVIDIA RTX 5060) via [Ollama](h
 
 > **Tip**: You can switch Vision models anytime via `--vision-model qwen2.5vl:7b` or `OLLAMA_VISION_MODEL` without modifying code.
 
+### Mode C — Production Dual-Backend Mode: Docker PostgreSQL 17 + `pgvector` (v1.4)
+Upgrade from single-file SQLite to **PostgreSQL 17 + `pgvector` (HNSW cosine index) + native `tsvector` (GIN) + LangGraph `PostgresSaver` + database-level WORM trigger** on `audit_decisions`:
+
+1. Install optional PostgreSQL extras once (already included if using Docker):
+   ```powershell
+   .venv-test\Scripts\pip.exe install -e ".[postgres]"
+   ```
+2. Start PostgreSQL 17 (`pgvector/pgvector:pg17`) locally via Docker Compose:
+   ```powershell
+   docker compose --profile postgres up -d postgres
+   ```
+3. *(Optional)* Migrate your existing SQLite documents, chunks, audit ledger, and traces into PostgreSQL:
+   ```powershell
+   .venv-test\Scripts\python.exe -m src.migrate_sqlite_to_pg --sqlite data/alphashield_mvp.db --pg-url postgresql://alphashield:alphashield_dev@127.0.0.1:5432/alphashield_grc
+   ```
+4. Launch AlphaShield GRC connected to PostgreSQL + Local Ollama GPU:
+   ```powershell
+   .venv-test\Scripts\python.exe run.py --db-url postgresql://alphashield:alphashield_dev@127.0.0.1:5432/alphashield_grc --llm ollama --ollama-model qwen3:8b-q4_K_M --embed ollama --vision-model qwen3.5:4b
+   ```
+   Verify the sidebar badge switches to **`PostgreSQL + pgvector + MCP`** and `/health` reports `"db_backend": "postgresql"`, `"vector_engine": "pgvector-hnsw"`, `"ledger_immutability": "pg-trigger"`, `"langgraph_checkpointer": "PostgresSaver"`.
+
 ---
 
 ## 2. How the 8 GB VRAM Orchestrator Works

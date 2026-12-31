@@ -921,30 +921,43 @@ class RAGEngine:
         organization: str | None = None,
         control_tag: str | None = None,
     ) -> list[dict[str, Any]]:
-        q_vec = np.array(self.embed_query(query), dtype=np.float32)
-        q_norm = float(np.linalg.norm(q_vec))
-        all_chunks = [
-            r
-            for r in self.db.get_all_chunks()
-            if _matches_metadata_filters(r, organization=organization, control_tag=control_tag)
-        ]
+        raw_q_vec = self.embed_query(query)
         # Transformer embeddings (e.g. nomic-embed-text) have higher cosine baseline than
         # sparse hash vectors; a higher floor prevents unrelated out-of-scope bleed.
         min_sim = 0.50 if self.embedding_provider == "ollama" else 0.05
+
         scored: list[tuple[float, dict[str, Any]]] = []
-        for row in all_chunks:
-            c_vec = np.array(json.loads(row["embedding_json"]), dtype=np.float32)
-            if c_vec.shape != q_vec.shape:
-                continue
-            c_norm = float(np.linalg.norm(c_vec))
-            sim = (
-                float(np.dot(q_vec, c_vec) / (q_norm * c_norm))
-                if (q_norm > 0 and c_norm > 0)
-                else 0.0
-            )
-            if sim <= min_sim:
-                continue
-            scored.append((sim, row))
+        if hasattr(self.db, "search_dense"):
+            # Native PostgreSQL pgvector HNSW cosine similarity path.
+            fetch_limit = limit * 5 if (organization or control_tag) else limit
+            for row in self.db.search_dense(raw_q_vec, limit=fetch_limit, min_sim=min_sim):
+                if _matches_metadata_filters(
+                    row, organization=organization, control_tag=control_tag
+                ):
+                    scored.append((float(row["similarity"]), row))
+        else:
+            q_vec = np.array(raw_q_vec, dtype=np.float32)
+            q_norm = float(np.linalg.norm(q_vec))
+            all_chunks = [
+                r
+                for r in self.db.get_all_chunks()
+                if _matches_metadata_filters(
+                    r, organization=organization, control_tag=control_tag
+                )
+            ]
+            for row in all_chunks:
+                c_vec = np.array(json.loads(row["embedding_json"]), dtype=np.float32)
+                if c_vec.shape != q_vec.shape:
+                    continue
+                c_norm = float(np.linalg.norm(c_vec))
+                sim = (
+                    float(np.dot(q_vec, c_vec) / (q_norm * c_norm))
+                    if (q_norm > 0 and c_norm > 0)
+                    else 0.0
+                )
+                if sim <= min_sim:
+                    continue
+                scored.append((sim, row))
 
         scored.sort(key=lambda pair: pair[0], reverse=True)
         hits: list[dict[str, Any]] = []

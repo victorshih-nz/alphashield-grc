@@ -536,6 +536,13 @@ async function refreshHealth() {
 
     state.health = { status: "ok", model, docs, chunks, traces };
     dot.className = "status-dot is-ok";
+    const stackLbl = $("health-stack-label");
+    if (stackLbl) {
+      stackLbl.textContent =
+        data.db_backend === "postgresql"
+          ? "PostgreSQL + pgvector + MCP"
+          : "SQLite + LangGraph + MCP";
+    }
     $("health-model").textContent = String(model);
     const embedEl = $("health-embed");
     if (embedEl) embedEl.textContent = `${embedModel}${embedDim}`;

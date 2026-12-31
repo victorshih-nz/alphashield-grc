@@ -1,8 +1,14 @@
-# AlphaShield GRC AI Agent MVP — Portable Single-Container VPS Compose
-# Default run (1 container, SQLite + LangGraph + MCP + UI on port 8000):
-#   docker compose up --build -d
-# Optional Redis rate-limit profile:
-#   docker compose --profile redis up --build -d
+# AlphaShield GRC AI Agent Studio — Portable Compose (SQLite default + Optional Postgres 17/pgvector & Redis)
+#
+# 1. Default single-container SQLite mode:
+#      docker compose up --build -d
+# 2. Local Python app + Docker PostgreSQL 17 (pgvector) only:
+#      docker compose --profile postgres up -d postgres
+#      python run.py --db-url postgresql://alphashield:alphashield_dev@127.0.0.1:5432/alphashield_grc
+# 3. Full containerized PostgreSQL 17 + pgvector mode:
+#      DATABASE_URL=postgresql://alphashield:alphashield_dev@postgres:5432/alphashield_grc docker compose --profile postgres up --build -d
+# 4. Optional Redis rate-limit profile:
+#      docker compose --profile redis up --build -d
 
 services:
   app:
@@ -15,8 +21,12 @@ services:
     environment:
       LLM_PROVIDER: ${LLM_PROVIDER:-fake}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
-      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:8b}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:8b-q4_K_M}
+      OLLAMA_VISION_MODEL: ${OLLAMA_VISION_MODEL:-qwen3.5:4b}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-hash}
+      OLLAMA_EMBED_MODEL: ${OLLAMA_EMBED_MODEL:-nomic-embed-text}
       SQLITE_PATH: /app/data/alphashield_mvp.db
+      DATABASE_URL: ${DATABASE_URL:-}
       REDIS_URL: ${REDIS_URL:-}
       LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
       LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
@@ -27,6 +37,28 @@ services:
       - "host.docker.internal:host-gateway"
     security_opt:
       - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+  postgres:
+    image: pgvector/pgvector:pg17
+    profiles: ["postgres"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-alphashield}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-alphashield_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-alphashield_grc}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-alphashield} -d ${POSTGRES_DB:-alphashield_grc}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     deploy:
       resources:
         limits:
@@ -44,3 +76,4 @@ services:
 
 volumes:
   mvp_data:
+  pg_data:

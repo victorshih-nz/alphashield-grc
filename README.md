@@ -1,7 +1,8 @@
-# AlphaShield GRC — AI Agent Studio (v1.3 · LangGraph · MCP · Multi-Format Vision RAG)
+# AlphaShield GRC — AI Agent Studio (v1.4 · LangGraph · MCP · Vision RAG · PostgreSQL pgvector)
 
 A KISS, single-port, local-first **ISO 27001, NZISM/NZ NCSC, NIST & NZ Tax Compliance AI Agent** built by **Victor Shih** to demonstrate production-grade AI governance and agent engineering end to end:
 
+- **Dual-Backend Persistence: SQLite WAL (Zero-Setup) + PostgreSQL 17 `pgvector` (v1.4)**: Defaults to single-file SQLite for 30-second local demos; set `DATABASE_URL` (or `docker compose --profile postgres up -d postgres`) to switch cleanly to **PostgreSQL 17 + `pgvector` HNSW cosine indexing (64d & 768d) + native `tsvector` GIN full-text search + LangGraph `PostgresSaver` + database-level WORM immutability trigger** blocking `UPDATE`/`DELETE` on `audit_decisions`. Includes a one-command SQLite → PostgreSQL migrator (`python -m src.migrate_sqlite_to_pg`).
 - **2-Path Multi-Format Evidence Engine & Local Vision OCR (v1.3)**: Supports 12 evidence formats — **Path A (`Native Fast`, 0 GPU)** parses `.docx`, `.xlsx`, `.pptx` (`MarkItDown`), `.csv` (atomic Markdown tables), `.json`, `.log`, `.md`, `.txt`, and text-selectable `.pdf`; **Path B (`Local VLM`)** routes screenshots (`.png/.jpg/.webp`) and scanned PDF pages (`pypdfium2`, `< 80` chars/page) through a debounced micro-batch worker using local **Ollama `qwen3.5:4b`** (100% 31/31 fact recall, `[ILLEGIBLE]` marking on blurred regions, 0 hallucinations). Includes **Manual / Auto / Merge Control Tagging**, **Original Raw Source Viewer**, **SHA-256 deduplication**, and **single-document rollback**.
 - **8 GB VRAM GPU Orchestrator**: Single-slot GPU mutex with explicit `keep_alive: 0` model eviction between Chat (`qwen3:8b-q4_K_M`, `10m`) and Vision (`qwen3.5:4b`, `90s`), pinned `nomic-embed-text` (`30m`), non-blocking Tab 1 chat pre-warm, and a live header GPU status indicator.
 - **Hybrid RAG, NLP Dynamic Chunking & 768d Local Embeddings**: Abbreviation-safe sentence splitting, atomic Markdown table protection, complete-sentence overlap, optional semantic cosine-drop breakpoints (`fixed` | `sentence` | `semantic`), Organization & Control Tag metadata filtering, SQLite FTS5 **BM25** + switchable **64-dim Hash / 768-dim Ollama `nomic-embed-text`** + **RRF** + **Explainable 5-Feature Reranker** with `VLM OCR` provenance badges.
@@ -77,7 +78,9 @@ python run.py --port 8080                                                       
 | File | Role |
 |---|---|
 | `src/config.py` | Environment config (`fake` / `ollama` / `openai_compatible`, GPU VRAM keep-alives, SQLite, optional Redis/Langfuse) |
-| `src/db.py` | Single-file SQLite WAL database + FTS5 BM25 virtual table + traces, eval runs, audit decisions & safe migrations |
+| `src/db.py` | Single-file SQLite WAL database + FTS5 BM25 + dual-backend `create_database()` factory |
+| `src/db_postgres.py` | PostgreSQL 17 + `pgvector` HNSW cosine search + `tsvector` GIN + `audit_decisions` WORM immutability trigger |
+| `src/migrate_sqlite_to_pg.py` | Idempotent one-command CLI migrator from local SQLite DB to PostgreSQL + `pgvector` |
 | `src/gpu_manager.py` | 8 GB VRAM single-slot GPU orchestrator (`keep_alive: 0` explicit eviction, Vision/Chat switching, background pre-warm) |
 | `src/ingestion.py` | 2-path multi-format evidence engine (`MarkItDown` + `pypdfium2` + Ollama Vision micro-batch worker + Manual/Auto control tagging) |
 | `src/rag.py` | Section chunker (NLP/semantic/atomic tables), embeddings (64d hash / 768d Ollama), 4-mode retrieval + Cross-Feature Reranker |
@@ -104,10 +107,13 @@ python run.py --port 8080                                                       
   pytest -v tests/
   ruff check src/ tests/ run.py
   ```
-- **Single-Container VPS Deployment**:
+- **Single-Container & PostgreSQL 17 (`pgvector`) Docker Deployment**:
   ```bash
-  docker compose up --build -d                   # Single 512M container (SQLite + LangGraph + UI)
-  docker compose --profile redis up --build -d   # With optional Redis rate limiter
+  docker compose up --build -d                               # Single 512M container (SQLite + LangGraph + UI)
+  docker compose --profile postgres up -d postgres           # Start local PostgreSQL 17 + pgvector container
+  python -m src.migrate_sqlite_to_pg --pg-url postgresql://alphashield:alphashield_dev@127.0.0.1:5432/alphashield_grc
+  python run.py --db-url postgresql://alphashield:alphashield_dev@127.0.0.1:5432/alphashield_grc --llm ollama --embed ollama
+  docker compose --profile redis up --build -d               # With optional Redis rate limiter
   ```
 
 ---

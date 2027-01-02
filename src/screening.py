@@ -16,7 +16,6 @@ import logging
 import re
 import threading
 import time
-import uuid
 from collections import deque
 from collections.abc import Callable
 from contextlib import nullcontext
@@ -1131,6 +1130,13 @@ class EvidenceScreeningService:
                     "screening_status": "pending",
                     "standards_version": std_ver,
                     "mapped_controls": list(doc.get("control_tags") or []),
+                    "auditor_status": "pending",
+                    "auditor_posture": "",
+                    "auditor_action": "",
+                    "auditor_note": "",
+                    "auditor_reviewer": "",
+                    "decision_id": "",
+                    "reviewed_at": "",
                 }
             )
             self.enqueue_docs([doc_id])
@@ -1151,22 +1157,33 @@ class EvidenceScreeningService:
         for row in selected:
             did = str(row["doc_id"])
             ids.append(did)
-            self.db.upsert_evidence_screening(
-                {
-                    "doc_id": did,
-                    "organization": str(
-                        row.get("organization") or row.get("doc_organization") or ""
-                    ),
-                    "traffic_light": (
-                        "pending" if force else str(row.get("traffic_light") or "pending")
-                    ),
-                    "screening_status": "pending",
-                    "standards_version": std_ver,
-                    "mapped_controls": list(
-                        row.get("mapped_controls") or row.get("control_tags") or []
-                    ),
-                }
-            )
+            reset_payload: dict[str, Any] = {
+                "doc_id": did,
+                "organization": str(
+                    row.get("organization") or row.get("doc_organization") or ""
+                ),
+                "traffic_light": (
+                    "pending" if force else str(row.get("traffic_light") or "pending")
+                ),
+                "screening_status": "pending",
+                "standards_version": std_ver,
+                "mapped_controls": list(
+                    row.get("mapped_controls") or row.get("control_tags") or []
+                ),
+            }
+            if force or str(row.get("screening_status") or "") == "stale_standard":
+                reset_payload.update(
+                    {
+                        "auditor_status": "pending",
+                        "auditor_posture": "",
+                        "auditor_action": "",
+                        "auditor_note": "",
+                        "auditor_reviewer": "",
+                        "decision_id": "",
+                        "reviewed_at": "",
+                    }
+                )
+            self.db.upsert_evidence_screening(reset_payload)
         self.enqueue_docs(ids)
         return {"queued_docs": len(ids), "worker": self.worker_status()}
 
@@ -1469,6 +1486,13 @@ class EvidenceScreeningService:
                 "referenced_standards": referenced_standards,
                 "model_used": model_used,
                 "screened_at": utc_now(),
+                "auditor_status": "pending",
+                "auditor_posture": "",
+                "auditor_action": "",
+                "auditor_note": "",
+                "auditor_reviewer": "",
+                "decision_id": "",
+                "reviewed_at": "",
             }
         )
 
@@ -1494,6 +1518,15 @@ class EvidenceScreeningService:
             if screening is None:
                 raise KeyError(f"Evidence screening row for '{doc_id}' not found.")
 
+        existing_aud_status = str(screening.get("auditor_status") or "pending").strip().lower()
+        if existing_aud_status in {"approved", "rejected"}:
+            raise ValueError(
+                f"SCREENING_ALREADY_FINALIZED: '{doc_id}' was already {existing_aud_status} by "
+                f"{screening.get('auditor_reviewer') or 'auditor'} "
+                f"(Decision {screening.get('decision_id') or 'recorded'}). "
+                "Run Re-Screen on this document to start a new audit cycle."
+            )
+
         traffic_light = str(screening.get("traffic_light") or "pending").strip().lower()
         standards_version = int(
             screening.get("standards_version") or self.db.get_standards_version()
@@ -1510,13 +1543,17 @@ class EvidenceScreeningService:
             "remediation_advice": str(screening.get("remediation_advice") or ""),
             "mapped_controls": mapped_controls,
             "standards_version": standards_version,
+            "screened_at": str(screening.get("screened_at") or ""),
         }
         payload_sha256 = hashlib.sha256(
             json.dumps(
                 canonical_payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False
             ).encode("utf-8")
         ).hexdigest()
-        checkpoint_id = f"scr-{doc_id}-v{standards_version}-{uuid.uuid4().hex[:8]}"
+        cycle_digest = hashlib.sha256(
+            f"{doc_id}|{standards_version}|{screening.get('screened_at') or ''}".encode()
+        ).hexdigest()[:12]
+        checkpoint_id = f"scr-{doc_id}-v{standards_version}-{cycle_digest}"
         thread_id = f"screen-{doc_id}"
 
         if traffic_light == "red":

@@ -850,7 +850,7 @@ def create_app(
                     item.get("title", ""),
                     item.get("filename", ""),
                     org_val,
-                    item.get("traffic_light", ""),
+                    item.get("effective_traffic_light") or item.get("traffic_light", ""),
                     item.get("screening_status", ""),
                     controls_str,
                     item.get("extraction_method", ""),
@@ -919,6 +919,8 @@ def create_app(
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if res.get("status") == "permission_denied":
             raise HTTPException(
                 status_code=403,

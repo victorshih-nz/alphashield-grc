@@ -1236,9 +1236,9 @@ function renderScreeningList() {
         .join("");
 
       const decisionBtnLabel = drawerOpen
-        ? "Close Sign-Off"
+        ? "Close Decision"
         : isReviewed
-        ? "Edit Auditor Decision"
+        ? "View Decision (Locked)"
         : "Auditor Decision";
 
       return `
@@ -1303,38 +1303,45 @@ function renderScreeningList() {
 
           <div class="scr-signoff-drawer" data-scr-drawer="${escapeHtml(docId)}"${drawerOpen ? "" : " hidden"}>
             ${reviewedBannerHtml}
-            <div class="alert-inline alert-warn scr-rbac-warning"${isReadOnly ? "" : " hidden"}>
-              Active role is <strong>read_only</strong>. Recording an auditor sign-off will be blocked by live RBAC enforcement (HTTP 403). Switch to <strong>auditor</strong> in the sidebar to approve or reject.
-            </div>
-            <div class="scr-signoff-form" data-scr-form="${escapeHtml(docId)}">
-              <div class="scr-signoff-grid">
-                <div class="field-group">
-                  <label class="field-label">Final Posture (Override)</label>
-                  <select class="select-input mono" data-scr-field="posture">
-                    ${postureOptions}
-                  </select>
-                </div>
-                <div class="field-group">
-                  <label class="field-label">Evidence Action</label>
-                  <select class="select-input" data-scr-field="action">
-                    ${actionOptions}
-                  </select>
-                </div>
-                <div class="field-group">
-                  <label class="field-label">Reviewer Identity</label>
-                  <input type="text" class="input-text" data-scr-field="reviewer" value="${escapeHtml(defaultReviewer)}" placeholder="auditor@company.com">
-                </div>
-                <div class="field-group">
-                  <label class="field-label">Auditor Justification / Note</label>
-                  <input type="text" class="input-text" data-scr-field="note" value="${escapeHtml(defaultNote)}" placeholder="Record objective audit justification or follow-up instructions…">
-                </div>
-              </div>
-              <div class="scr-signoff-error" data-scr-error="${escapeHtml(docId)}" hidden></div>
-              <div class="scr-signoff-actions">
-                <button type="button" class="btn btn-success btn-xs" data-scr-decision="approve" data-doc-id="${escapeHtml(docId)}">Approve &amp; Record</button>
-                <button type="button" class="btn btn-danger btn-xs" data-scr-decision="reject" data-doc-id="${escapeHtml(docId)}">Reject &amp; Flag</button>
-              </div>
-            </div>
+            ${
+              isReviewed
+                ? `<div class="scr-locked-footer">
+                    <span class="muted-sm">Finalized on Immutable Audit Ledger — locked against duplicate sign-off. Run <strong>Re-Screen</strong> to open a new audit cycle.</span>
+                    <button type="button" class="btn btn-secondary btn-xs" data-scr-rescreen="${escapeHtml(docId)}">Re-Screen to Re-Audit</button>
+                  </div>`
+                : `<div class="alert-inline alert-warn scr-rbac-warning"${isReadOnly ? "" : " hidden"}>
+                    Active role is <strong>read_only</strong>. Recording an auditor sign-off will be blocked by live RBAC enforcement (HTTP 403). Switch to <strong>auditor</strong> in the sidebar to approve or reject.
+                  </div>
+                  <div class="scr-signoff-form" data-scr-form="${escapeHtml(docId)}">
+                    <div class="scr-signoff-grid">
+                      <div class="field-group">
+                        <label class="field-label">Final Posture (Override)</label>
+                        <select class="select-input mono" data-scr-field="posture">
+                          ${postureOptions}
+                        </select>
+                      </div>
+                      <div class="field-group">
+                        <label class="field-label">Evidence Action</label>
+                        <select class="select-input" data-scr-field="action">
+                          ${actionOptions}
+                        </select>
+                      </div>
+                      <div class="field-group">
+                        <label class="field-label">Reviewer Identity</label>
+                        <input type="text" class="input-text" data-scr-field="reviewer" value="${escapeHtml(defaultReviewer)}" placeholder="auditor@company.com">
+                      </div>
+                      <div class="field-group">
+                        <label class="field-label">Auditor Justification / Note</label>
+                        <input type="text" class="input-text" data-scr-field="note" value="${escapeHtml(defaultNote)}" placeholder="Record objective audit justification or follow-up instructions…">
+                      </div>
+                    </div>
+                    <div class="scr-signoff-error" data-scr-error="${escapeHtml(docId)}" hidden></div>
+                    <div class="scr-signoff-actions">
+                      <button type="button" class="btn btn-success btn-xs" data-scr-decision="approve" data-doc-id="${escapeHtml(docId)}">Approve &amp; Record</button>
+                      <button type="button" class="btn btn-danger btn-xs" data-scr-decision="reject" data-doc-id="${escapeHtml(docId)}">Reject &amp; Flag</button>
+                    </div>
+                  </div>`
+            }
           </div>
         </article>`;
     })

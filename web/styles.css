@@ -3243,6 +3243,15 @@ pre {
   font-weight: 700;
 }
 
+.scr-locked-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+}
+
 .raw-viewer-pre {
   margin: 0;
   padding: 14px 16px;

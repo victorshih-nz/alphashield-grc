@@ -593,3 +593,38 @@ def test_auditor_signoff_rbac_and_filtered_audit_ledger_export(tmp_path: Path) -
         assert synced["FIN-EVD-001"]["auditor_status"] == "approved"
         assert synced["FIN-EVD-001"]["auditor_reviewer"] == "Tab1 Lead Auditor"
         assert synced["FIN-EVD-001"]["effective_traffic_light"] == "green"
+
+        # 5g. Single-use finality: duplicate Approve/Reject blocked with HTTP 409 until Re-Screen!
+        r_dup = client.post(
+            "/api/screening/FIN-EVD-002/decision",
+            json={
+                "approved": True,
+                "reviewer": "Duplicate Clicker",
+                "note": "Should be rejected by finality lock",
+                "role": "auditor",
+            },
+        )
+        assert r_dup.status_code == 409
+        assert "SCREENING_ALREADY_FINALIZED" in r_dup.json()["detail"]
+
+        # Running Re-Screen opens a fresh audit cycle while preserving historical ledger rows
+        prev_ledger_count = client.get("/api/audit/decisions").json()["total"]
+        r_rescr = client.post("/api/screening/run", json={"doc_id": "FIN-EVD-002"})
+        assert r_rescr.status_code == 200
+        assert app.state.screening.wait_for_idle(timeout=5.0) is True
+        unlocked = {i["doc_id"]: i for i in client.get("/api/screening").json()["items"]}
+        assert unlocked["FIN-EVD-002"]["auditor_status"] == "pending"
+
+        r_new_cycle = client.post(
+            "/api/screening/FIN-EVD-002/decision",
+            json={
+                "approved": True,
+                "reviewer": "Re-Audit Reviewer",
+                "note": "Verified after fresh Re-Screen cycle",
+                "role": "auditor",
+                "final_posture_override": "green",
+                "action_required": "none_compliant",
+            },
+        )
+        assert r_new_cycle.status_code == 200
+        assert client.get("/api/audit/decisions").json()["total"] == prev_ledger_count + 1

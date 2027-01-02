@@ -1,6 +1,6 @@
-# AlphaShield GRC — User & Operations Manual (v1.3)
+# AlphaShield GRC — User & Operations Manual (v2.0)
 
-A practical guide to launching, operating, and auditing with **AlphaShield GRC — AI Agent Studio** (LangGraph + Fail-Closed MCP + 2-Path Multi-Format Hybrid RAG + 8 GB Local GPU Orchestration).
+A practical guide to launching, operating, and auditing with **AlphaShield GRC** — featuring dual **Auditor Mode / Engineering Mode**, top-down **Preliminary Red / Amber / Green Evidence Screening**, **Multi-Format Local Vision RAG**, **Fail-Closed MCP**, and **SQLite / PostgreSQL 17 (`pgvector`)** persistence.
 
 ---
 
@@ -70,9 +70,27 @@ Watch the live **GPU Status Pill** in the top-right header (`GPU: qwen3:8b-q4_K_
 
 ---
 
-## 3. Tab-by-Tab Operations Guide
+## 3. Dual View Modes & Tab-by-Tab Operations Guide
 
-### Tab 1 — Agent Studio (LangGraph DAG · Streaming · HITL Sign-Off)
+Use the **Auditor / Engineering** switcher at the top of the left sidebar:
+- **Auditor Mode (Default)**: Clean, jargon-free workbench showing 4 tabs (**Evidence Screening**, **Audit Q&A**, **Evidence Vault**, **Audit Ledger**), hiding internal chunking, 4-mode retrieval matrices, LangGraph DAG graphs, and JSON-RPC panels.
+- **Engineering Mode**: Unlocks all 5 tabs and full technical internals (**Evidence Screening**, **Agent Studio + DAG**, **RAG & Rerank Lab**, **25-Case Golden Eval**, **Traces & Live MCP Playground**).
+
+### Tab 0 — Evidence Screening (Preliminary Red / Amber / Green Triage · v2.0)
+Your starting point for auditing an entire evidence package top-down before deep-dive Q&A:
+
+1. **Set Organization Context & ISMS Scope (ISO Clause 4–5)**:
+   - Expand **Organization Context & ISMS Scope** to define or edit the audited entity's **Vision**, **ISMS Scope**, **Industry**, **Jurisdiction**, **Risk Appetite**, and **Key Assets**. Screening evaluates evidence against this top-down context — not just isolated clause text.
+2. **Automatic Pre-Warm, Auto-Screening & Standards-Change Re-Scan**:
+   - Switching to **Evidence Screening** or **Audit Q&A** triggers `POST /api/screening/auto-sync`, which pre-warms `qwen3:8b` (when Vision OCR is idle) and automatically screens all newly uploaded or stale evidence in the background.
+   - Whenever you upload, update, or delete a **Standard / Policy** document (`policy`, `tax_standard`, `procedure`, or `Public Standard`), AlphaShield increments `Standards Rev #N` and marks **all evidence for automatic re-screening**.
+3. **Review Traffic-Light Cards & Filter/Export**:
+   - Click any KPI card (**Readiness %**, **Red**, **Amber**, **Green**, **Pending**, **Signed Off**) or use the multi-dimensional filter bar (`Traffic Light`, `Organization`, `Control Tag`, `Auditor Review`, `Search`).
+   - Every card shows **Why (Assessment & Reason)**, **Objective Facts Observed**, and **Recommended Next Step (Evidence Guidance)**.
+   - Click **View Original** to inspect the raw source file, **Deep-Verify in Audit Q&A** to jump into Tab 1 with a pre-filled verification question, or open **Auditor Decision** right inside the card to **Approve / Override / Reject** (enforcing Fail-Closed MCP RBAC onto the Immutable Audit Ledger).
+   - Click **Export Report (CSV)** to download the filtered screening report (`alphashield_evidence_screening.csv`).
+
+### Tab 1 — Audit Q&A / Agent Studio (Deep-Dive Verification & HITL Sign-Off)
 Use Tab 1 to run compliance assessments against your Knowledge Vault and record tamper-evident auditor sign-offs.
 
 1. **Scope Your Audit (Optional)**:

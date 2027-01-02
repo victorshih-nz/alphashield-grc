@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="description" content="AlphaShield GRC AI Agent MVP — LangGraph HITL Studio, Hybrid RAG Rerank Lab, Golden Evaluation & MCP Inspector">
-  <title>AlphaShield GRC · AI Agent MVP Studio</title>
+  <meta name="description" content="AlphaShield GRC Audit Studio v2.0 — Evidence Screening, LangGraph HITL Studio, Hybrid RAG Rerank Lab, Golden Evaluation & MCP Inspector">
+  <title>AlphaShield GRC · Audit Studio v2.0</title>
   <link rel="stylesheet" href="/styles.css">
 </head>
-<body>
+<body class="mode-auditor">
   <div class="app-shell">
     <!-- Left Navigation Rail -->
     <aside class="sidebar" aria-label="Primary navigation">
@@ -21,12 +21,37 @@
           </div>
           <div class="brand-copy">
             <div class="brand-title">AlphaShield GRC</div>
-            <div class="brand-sub">AI Agent MVP</div>
+            <div class="brand-sub">Audit Studio v2.0</div>
+          </div>
+        </div>
+
+        <!-- Workspace View Mode Switcher (Auditor vs Engineering) -->
+        <div class="view-mode-wrap" aria-label="Workspace view mode">
+          <div class="view-mode-switch" role="group" aria-label="Select workspace view mode">
+            <button type="button" class="view-mode-btn is-active" id="mode-btn-auditor" data-view-mode="auditor" aria-pressed="true">Auditor</button>
+            <button type="button" class="view-mode-btn" id="mode-btn-engineering" data-view-mode="engineering" aria-pressed="false">Engineering</button>
           </div>
         </div>
 
         <nav class="nav-list" role="tablist" aria-label="Workspaces">
-          <button type="button" class="nav-item is-active" role="tab" id="tab-btn-agent" data-tab="agent" aria-selected="true" aria-controls="panel-agent">
+          <button type="button" class="nav-item is-active" role="tab" id="tab-btn-screening" data-tab="screening" aria-selected="true" aria-controls="panel-screening">
+            <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <rect x="3.5" y="2.5" width="13" height="15" rx="2.5" stroke="currentColor" stroke-width="1.6"/>
+              <circle cx="7.5" cy="6.8" r="1.2" fill="currentColor"/>
+              <path d="M10.5 6.8H13.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+              <circle cx="7.5" cy="10.2" r="1.2" fill="currentColor"/>
+              <path d="M10.5 10.2H13.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+              <circle cx="7.5" cy="13.6" r="1.2" fill="currentColor"/>
+              <path d="M10.5 13.6H13.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+            <span class="nav-text">
+              <span class="nav-label">Evidence Screening</span>
+              <span class="nav-hint">Red · Amber · Green Triage</span>
+            </span>
+            <span class="nav-badge nav-badge-red" id="nav-screening-badge" hidden>0</span>
+          </button>
+
+          <button type="button" class="nav-item" role="tab" id="tab-btn-agent" data-tab="agent" aria-selected="false" aria-controls="panel-agent">
             <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
               <circle cx="4.5" cy="5.5" r="2.2" stroke="currentColor" stroke-width="1.6"/>
               <circle cx="15.5" cy="5.5" r="2.2" stroke="currentColor" stroke-width="1.6"/>
@@ -34,8 +59,8 @@
               <path d="M6.7 5.5H13.3M5.6 7.4L8.8 12.6M14.4 7.4L11.2 12.6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
             </svg>
             <span class="nav-text">
-              <span class="nav-label">Agent Studio</span>
-              <span class="nav-hint">LangGraph · SSE · HITL</span>
+              <span class="nav-label">Audit Q&amp;A</span>
+              <span class="nav-hint">Deep Verify · Sign-Off</span>
             </span>
             <span class="nav-badge" id="nav-paused-badge" hidden>0</span>
           </button>
@@ -47,12 +72,12 @@
               <path d="M6.5 8.5H10.5M8.5 6.5V10.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
             </svg>
             <span class="nav-text">
-              <span class="nav-label">RAG &amp; Rerank Lab</span>
-              <span class="nav-hint">Hybrid RRF · Vault</span>
+              <span class="nav-label">Evidence Vault</span>
+              <span class="nav-hint">Upload · Tag · Inspect</span>
             </span>
           </button>
 
-          <button type="button" class="nav-item" role="tab" id="tab-btn-eval" data-tab="eval" aria-selected="false" aria-controls="panel-eval">
+          <button type="button" class="nav-item eng-only" role="tab" id="tab-btn-eval" data-tab="eval" aria-selected="false" aria-controls="panel-eval">
             <svg class="nav-icon" viewBox="0 0 20 20" fill="none" aria-hidden="true">
               <rect x="3" y="10.5" width="3.2" height="6.5" rx="0.8" stroke="currentColor" stroke-width="1.5"/>
               <rect x="8.4" y="7" width="3.2" height="10" rx="0.8" stroke="currentColor" stroke-width="1.5"/>
@@ -72,8 +97,8 @@
               <circle cx="4.5" cy="15" r="1.4" fill="currentColor"/>
             </svg>
             <span class="nav-text">
-              <span class="nav-label">Traces &amp; MCP Lab</span>
-              <span class="nav-hint">Waterfall · JSON-RPC</span>
+              <span class="nav-label">Audit Ledger</span>
+              <span class="nav-hint">Filter · Export Checklist</span>
             </span>
           </button>
         </nav>
@@ -142,8 +167,8 @@
     <main class="workspace">
       <header class="workspace-header">
         <div class="header-copy">
-          <h1 class="workspace-title" id="workspace-title">Agent Studio</h1>
-          <p class="workspace-subtitle" id="workspace-subtitle">LangGraph stateful reasoning, live SSE streaming, MCP tool governance &amp; SQLite Human-in-the-Loop checkpoints.</p>
+          <h1 class="workspace-title" id="workspace-title">Evidence Screening</h1>
+          <p class="workspace-subtitle" id="workspace-subtitle">Preliminary Red / Amber / Green compliance triage against Organization ISMS Scope, Standards &amp; Objective Facts.</p>
         </div>
         <div class="header-pills">
           <span class="pill pill-grey mono" id="header-gpu-pill" title="Local 8 GB VRAM GPU &amp; Vision model status">GPU: Checking…</span>
@@ -155,11 +180,202 @@
       <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
 
       <!-- =============================================================== -->
+      <!-- TAB 0: EVIDENCE SCREENING (PRIMARY AUDITOR WORKSPACE)           -->
+      <!-- =============================================================== -->
+      <section class="tab-panel is-active" id="panel-screening" data-panel="screening" role="tabpanel" aria-labelledby="tab-btn-screening">
+        <!-- Top Action & Readiness Strip -->
+        <section class="card screening-hero-card" aria-label="Preliminary Evidence Screening Summary">
+          <div class="card-header">
+            <div class="card-title-row">
+              <h2 class="card-title">Preliminary Evidence Screening</h2>
+              <span class="pill pill-blue mono" id="screening-std-ver">Standards Rev #1</span>
+              <span class="pill pill-grey mono" id="screening-worker-pill">Idle</span>
+            </div>
+            <div class="eval-toolbar-actions">
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-screen-pending">Screen Pending</button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btn-rescreen-all">Re-Screen All</button>
+              <a class="btn btn-primary btn-xs" id="btn-export-screening-csv" href="/api/screening/export.csv" download="alphashield_evidence_screening.csv">Export Report (CSV)</a>
+            </div>
+          </div>
+
+          <!-- 6 Clickable Readiness & Traffic-Light KPI Cards -->
+          <div class="screening-kpi-grid" id="screening-kpi-grid" role="group" aria-label="Screening readiness and traffic-light filters">
+            <button type="button" class="scr-kpi-card is-readiness" data-kpi-filter-reset="true">
+              <span class="scr-kpi-label">Readiness Score</span>
+              <span class="scr-kpi-value mono" id="scr-kpi-readiness">0%</span>
+              <progress class="scr-readiness-progress" id="scr-readiness-progress" value="0" max="100"></progress>
+              <span class="scr-kpi-sub" id="scr-kpi-total-sub">0 documents</span>
+            </button>
+
+            <button type="button" class="scr-kpi-card is-red" data-kpi-filter-light="red">
+              <span class="scr-kpi-label"><span class="tl-dot is-red" aria-hidden="true"></span>Red · Critical</span>
+              <span class="scr-kpi-value mono" id="scr-kpi-red">0</span>
+              <span class="scr-kpi-sub">Action required</span>
+            </button>
+
+            <button type="button" class="scr-kpi-card is-amber" data-kpi-filter-light="amber">
+              <span class="scr-kpi-label"><span class="tl-dot is-amber" aria-hidden="true"></span>Amber · Review</span>
+              <span class="scr-kpi-value mono" id="scr-kpi-amber">0</span>
+              <span class="scr-kpi-sub">Needs supplement</span>
+            </button>
+
+            <button type="button" class="scr-kpi-card is-green" data-kpi-filter-light="green">
+              <span class="scr-kpi-label"><span class="tl-dot is-green" aria-hidden="true"></span>Green · Ready</span>
+              <span class="scr-kpi-value mono" id="scr-kpi-green">0</span>
+              <span class="scr-kpi-sub">Ready for sign-off</span>
+            </button>
+
+            <button type="button" class="scr-kpi-card is-pending" data-kpi-filter-light="pending">
+              <span class="scr-kpi-label"><span class="tl-dot is-pending" aria-hidden="true"></span>Pending / Stale</span>
+              <span class="scr-kpi-value mono" id="scr-kpi-pending">0</span>
+              <span class="scr-kpi-sub" id="scr-kpi-stale-sub">Awaiting triage</span>
+            </button>
+
+            <button type="button" class="scr-kpi-card is-signed" data-kpi-filter-auditor="approved">
+              <span class="scr-kpi-label"><span class="tl-dot is-signed" aria-hidden="true"></span>Signed Off</span>
+              <span class="scr-kpi-value mono" id="scr-kpi-signed">0</span>
+              <span class="scr-kpi-sub">Auditor approved</span>
+            </button>
+          </div>
+        </section>
+
+        <!-- Collapsible Organization Context & ISMS Scope Card (ISO 27001 Clause 4–5) -->
+        <details class="card org-context-card" id="org-context-details">
+          <summary class="org-context-summary">
+            <div class="org-context-summary-main">
+              <div class="card-title-row">
+                <span class="org-context-chevron" aria-hidden="true">▸</span>
+                <span class="card-title">Organization Context &amp; ISMS Scope (ISO Clause 4–5)</span>
+                <span class="pill pill-blue" id="org-context-active-pill">Default Organization</span>
+              </div>
+              <p class="org-context-hint">Screening evaluates evidence top-down against Org Vision, Scope, Risk Appetite, Standards &amp; Objective Facts.</p>
+            </div>
+            <span class="pill pill-subtle">Expand / Edit</span>
+          </summary>
+
+          <form id="org-profile-form" class="org-profile-form">
+            <div class="form-grid-2">
+              <div class="field-group">
+                <label class="field-label" for="org-profile-select">Select Organization Profile</label>
+                <select id="org-profile-select" class="select-input">
+                  <option value="__new__">+ New Organization</option>
+                </select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="org-profile-name">Organization Name</label>
+                <input type="text" id="org-profile-name" class="input-text" placeholder="e.g. KiwiPay NZ" required>
+              </div>
+            </div>
+
+            <div class="form-grid-2">
+              <div class="field-group">
+                <label class="field-label" for="org-profile-vision">Vision / Security Mission</label>
+                <textarea id="org-profile-vision" class="composer-textarea org-textarea" rows="2" placeholder="e.g. Maintain trusted, zero-breach digital payment infrastructure aligned with ISO 27001 and NZ Privacy Act."></textarea>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="org-profile-scope">ISMS Scope (ISO 27001 Clause 4.3)</label>
+                <textarea id="org-profile-scope" class="composer-textarea org-textarea" rows="2" placeholder="e.g. Production cloud payment APIs, PostgreSQL ledger, identity &amp; privileged access (Okta), and NZ financial tax records."></textarea>
+              </div>
+            </div>
+
+            <div class="org-grid-3">
+              <div class="field-group">
+                <label class="field-label" for="org-profile-industry">Industry</label>
+                <input type="text" id="org-profile-industry" class="input-text" placeholder="e.g. FinTech / Regulated Payments">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="org-profile-jurisdiction">Jurisdiction / Mandates</label>
+                <input type="text" id="org-profile-jurisdiction" class="input-text" placeholder="e.g. New Zealand (IRD, NZ Privacy Act 2020, ISO 27001)">
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="org-profile-risk">Risk Appetite</label>
+                <input type="text" id="org-profile-risk" class="input-text" placeholder="e.g. Low — zero tolerance for unverified privileged access or stale backups">
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="org-profile-assets">Key Assets &amp; Crown Jewels</label>
+              <input type="text" id="org-profile-assets" class="input-text" placeholder="e.g. Customer PII, payment settlement ledger, HSM keys, production cloud accounts, tax retention archives">
+            </div>
+
+            <div class="org-profile-footer">
+              <label class="checkbox-label">
+                <input type="checkbox" id="org-profile-rescreen" checked>
+                <span>Re-screen organization evidence after saving</span>
+              </label>
+              <div class="eval-toolbar-actions">
+                <span class="muted-sm mono" id="org-profile-updated"></span>
+                <button type="submit" class="btn btn-primary btn-xs" id="btn-save-org-profile">Save Context</button>
+              </div>
+            </div>
+          </form>
+        </details>
+
+        <!-- Multi-Dimensional Filter Bar -->
+        <section class="card screening-filter-card" aria-label="Filter screening evidence">
+          <div class="screening-filter-bar">
+            <div class="scr-filter-field">
+              <label class="field-label" for="scr-filter-light">Traffic Light</label>
+              <select id="scr-filter-light" class="select-input select-sm">
+                <option value="">All Lights</option>
+                <option value="red">Red · Critical</option>
+                <option value="amber">Amber · Review</option>
+                <option value="green">Green · Ready</option>
+                <option value="pending">Pending</option>
+              </select>
+            </div>
+
+            <div class="scr-filter-field">
+              <label class="field-label" for="scr-filter-org">Organization</label>
+              <select id="scr-filter-org" class="select-input select-sm">
+                <option value="">All Organizations</option>
+              </select>
+            </div>
+
+            <div class="scr-filter-field">
+              <label class="field-label" for="scr-filter-control">Control Tag</label>
+              <select id="scr-filter-control" class="select-input select-sm mono">
+                <option value="">All Controls</option>
+              </select>
+            </div>
+
+            <div class="scr-filter-field">
+              <label class="field-label" for="scr-filter-auditor">Auditor Review</label>
+              <select id="scr-filter-auditor" class="select-input select-sm">
+                <option value="">All Reviews</option>
+                <option value="pending">Pending Human Review</option>
+                <option value="approved">Approved</option>
+                <option value="rejected">Rejected</option>
+              </select>
+            </div>
+
+            <div class="scr-filter-field scr-filter-search-wrap">
+              <label class="field-label" for="scr-filter-search">Search Findings</label>
+              <input type="search" id="scr-filter-search" class="input-text input-sm" placeholder="Filter by filename, finding, or remediation advice…">
+            </div>
+
+            <div class="scr-filter-actions">
+              <span class="pill pill-grey mono" id="scr-filter-count">0 items</span>
+              <button type="button" class="btn btn-ghost btn-xs" id="btn-scr-reset-filters">Reset Filters</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Evidence Screening Cards List -->
+        <div class="screening-list" id="screening-list" aria-live="polite">
+          <div class="empty-state">
+            <div class="empty-title">Loading Preliminary Screening…</div>
+            <p class="empty-copy">Evaluating uploaded evidence against Organization ISMS Scope and compliance standards.</p>
+          </div>
+        </div>
+      </section>
+
+      <!-- =============================================================== -->
       <!-- TAB 1: AGENT STUDIO                                             -->
       <!-- =============================================================== -->
-      <section class="tab-panel is-active" id="panel-agent" data-panel="agent" role="tabpanel" aria-labelledby="tab-btn-agent">
+      <section class="tab-panel" id="panel-agent" data-panel="agent" role="tabpanel" aria-labelledby="tab-btn-agent" hidden>
         <!-- Live LangGraph Execution DAG -->
-        <section class="card dag-card" aria-label="LangGraph execution graph">
+        <section class="card dag-card eng-only" aria-label="LangGraph execution graph">
           <div class="card-header">
             <div class="card-title-row">
               <h2 class="card-title">LangGraph Execution DAG</h2>
@@ -467,7 +683,7 @@
 
           <!-- Right Rail Column: MCP Tool Calls Log + Persistent SQLite Threads -->
           <div class="agent-side-col">
-            <section class="card" aria-label="MCP Tool Calls Log">
+            <section class="card eng-only" aria-label="MCP Tool Calls Log">
               <div class="card-header">
                 <h2 class="card-title">MCP Tool Calls Log</h2>
                 <span class="pill pill-grey mono" id="mcp-log-count">0 calls</span>
@@ -502,7 +718,7 @@
       <!-- =============================================================== -->
       <section class="tab-panel" id="panel-rag" data-panel="rag" role="tabpanel" aria-labelledby="tab-btn-rag" hidden>
         <!-- Retrieval & Rerank Lab -->
-        <section class="card" aria-label="Live Retrieval and Rerank Lab">
+        <section class="card eng-only" aria-label="Live Retrieval and Rerank Lab">
           <div class="card-header">
             <div class="card-title-row">
               <h2 class="card-title">Live Retrieval &amp; Rerank Comparator</h2>
@@ -601,11 +817,11 @@
               </div>
               <div class="eval-toolbar-actions">
                 <label for="rag-embed-select" class="sr-only">Embedding model</label>
-                <select id="rag-embed-select" class="select-input select-sm mono" title="Switch vector embedding engine">
+                <select id="rag-embed-select" class="select-input select-sm mono eng-only" title="Switch vector embedding engine">
                   <option value="hash::hash-embed-64-v1">Hash 64d (Offline)</option>
                   <option value="ollama::nomic-embed-text">Ollama nomic-embed-text (768d)</option>
                 </select>
-                <button type="button" class="btn btn-secondary btn-xs" id="btn-rag-reindex">Re-index</button>
+                <button type="button" class="btn btn-secondary btn-xs eng-only" id="btn-rag-reindex">Re-index</button>
                 <button type="button" class="btn btn-ghost btn-xs" id="btn-refresh-docs">Refresh</button>
               </div>
             </div>
@@ -700,7 +916,7 @@
                 <div class="control-chips-wrap" id="upload-control-chips" role="group" aria-label="Quick control tag picker"></div>
               </div>
 
-              <div class="form-grid-2">
+              <div class="form-grid-2 eng-only">
                 <div class="field-group">
                   <label class="field-label" for="upload-chunk-size">Chunk Size (chars)</label>
                   <input type="number" id="upload-chunk-size" class="input-text mono" value="450" min="120" max="2000" step="50">
@@ -711,10 +927,11 @@
                 </div>
               </div>
 
-              <div class="field-group">
+              <div class="field-group eng-only">
                 <label class="field-label" for="upload-chunk-strategy">Chunking Strategy (NLP Dynamic)</label>
                 <select id="upload-chunk-strategy" class="select-input">
-                  <option value="sentence" selected>sentence (NLP Sentence Boundary + Atomic Tables + Sentence Overlap)</option>
+                  <option value="auto" selected>Auto (AI NLP Semantic on 768d / Sentence offline)</option>
+                  <option value="sentence">sentence (NLP Sentence Boundary + Atomic Tables + Sentence Overlap)</option>
                   <option value="semantic">semantic (Embedding Cosine-Drop Dynamic Breakpoints)</option>
                   <option value="fixed">fixed (Legacy Character Window Baseline)</option>
                 </select>
@@ -920,7 +1137,7 @@
       <!-- =============================================================== -->
       <section class="tab-panel" id="panel-traces" data-panel="traces" role="tabpanel" aria-labelledby="tab-btn-traces" hidden>
         <!-- Trace & Cost Waterfall -->
-        <section class="card" aria-label="Trace and Cost Waterfall">
+        <section class="card eng-only" aria-label="Trace and Cost Waterfall">
           <div class="card-header">
             <div class="card-title-row">
               <h2 class="card-title">Trace &amp; Cost Waterfall</h2>
@@ -979,6 +1196,40 @@
             </div>
           </div>
           <p class="card-hint">Every human sign-off pins the frozen LangGraph <code>checkpoint_id</code>, canonical <code>payload_sha256</code>, auditor override status, and follow-up evidence action onto <code>audit_decisions</code>.</p>
+          <div class="ledger-filter-bar" role="group" aria-label="Filter audit decisions">
+            <label for="ledger-filter-control" class="sr-only">Filter by control code</label>
+            <select id="ledger-filter-control" class="select-input select-sm mono">
+              <option value="">Control: All</option>
+            </select>
+            <label for="ledger-filter-posture" class="sr-only">Filter by posture</label>
+            <select id="ledger-filter-posture" class="select-input select-sm mono">
+              <option value="">Posture: All</option>
+              <option value="green">green</option>
+              <option value="design_adequate">design_adequate</option>
+              <option value="insufficient_evidence">insufficient_evidence</option>
+              <option value="evidence_stale">evidence_stale</option>
+              <option value="ineffective">ineffective</option>
+              <option value="review_required">review_required</option>
+            </select>
+            <label for="ledger-filter-action" class="sr-only">Filter by evidence action</label>
+            <select id="ledger-filter-action" class="select-input select-sm">
+              <option value="">Action: All</option>
+              <option value="none_compliant">Compliant (No Action)</option>
+              <option value="supplement_evidence">Supplement Evidence</option>
+              <option value="replace_stale_evidence">Replace Stale Evidence</option>
+              <option value="remediate_conflict">Remediate Conflict (CAPA)</option>
+              <option value="further_review">Further Review</option>
+            </select>
+            <label for="ledger-filter-approved" class="sr-only">Filter by approval status</label>
+            <select id="ledger-filter-approved" class="select-input select-sm">
+              <option value="">Approved: All</option>
+              <option value="true">Approved: YES</option>
+              <option value="false">Approved: NO</option>
+            </select>
+            <label for="ledger-filter-search" class="sr-only">Search audit decisions</label>
+            <input type="search" id="ledger-filter-search" class="input-text input-sm ledger-search-input" placeholder="Search decision ID, reviewer, note…">
+            <button type="button" class="btn btn-ghost btn-xs" id="btn-ledger-reset-filters">Reset</button>
+          </div>
           <div class="table-wrap">
             <table class="data-table">
               <thead>
@@ -1003,7 +1254,7 @@
         </section>
 
         <!-- Live MCP JSON-RPC 2.0 Playground -->
-        <section class="card" aria-label="Live MCP JSON-RPC 2.0 Playground">
+        <section class="card eng-only" aria-label="Live MCP JSON-RPC 2.0 Playground">
           <div class="card-header">
             <div class="card-title-row">
               <h2 class="card-title">Live MCP (JSON-RPC 2.0) Playground</h2>

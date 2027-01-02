@@ -257,8 +257,63 @@ or operational continuity test evidence has been executed or uploaded to the evi
 ]
 
 
+SEED_ORG_PROFILES: list[dict[str, str]] = [
+    {
+        "org_name": "Aotearoa FinPay",
+        "vision": (
+            "Operate New Zealand's most trusted regulated digital payment and tax-compliant "
+            "settlement platform with zero tolerance for unverified privileged access or "
+            "statutory record loss."
+        ),
+        "isms_scope": (
+            "Production PostgreSQL financial ledgers, Okta/IAM privileged identity plane, "
+            "cloud payment APIs (ap-southeast-2), backup/DR infrastructure, and NZ IRD tax/GST "
+            "reporting pipelines."
+        ),
+        "industry": "Regulated FinTech & Payment Services",
+        "jurisdiction": "New Zealand (RBNZ, FMA, NZ IRD TAA 1994, Privacy Act 2020)",
+        "risk_appetite": (
+            "Low risk appetite: strict 90-day evidence freshness for MFA/backup/GST controls, "
+            "mandatory 7-year immutable tax log retention, and independent SOC 2/ISO assurance "
+            "for critical cloud suppliers."
+        ),
+        "key_assets": (
+            "finpay-prod-ledger (PostgreSQL 17), Okta Admin Tenant, GST Return Engine, "
+            "Production SIEM & Audit Archive, KiwiCloud Settlement APIs."
+        ),
+    },
+    {
+        "org_name": "KiwiPay",
+        "vision": (
+            "Deliver resilient, privacy-first financial and AI-assisted payment services across "
+            "Aotearoa with verifiable governance from board risk oversight down to infrastructure "
+            "controls."
+        ),
+        "isms_scope": (
+            "Auckland Data Centre (AKL-DC-01 Cage B2), Cloud IAM (kiwipay-prod-nz), Okta Admin "
+            "Portal, AI/ML risk models, production backup/SIEM pipelines, and NZ GST billing."
+        ),
+        "industry": "Digital Payments & AI-Enabled FinTech",
+        "jurisdiction": "New Zealand (ISO/IEC 27001:2022, NZ NCSC, NIST AI RMF, NZ IRD)",
+        "risk_appetite": (
+            "Low tolerance for physical access breaches (unescorted visitors or unrevoked leaver "
+            "badges), overdue key rotation (>90d), unapproved AI governance drafts, or premature "
+            "30-day log deletion violating 7-year tax mandates."
+        ),
+        "key_assets": (
+            "AKL-DC-01 Server Room, pg-ledger-prod, pg-gst-invoices, s3-audit-archive, "
+            "kiwipay-prod.okta.com, KiwiPay-Prod-SIEM."
+        ),
+    },
+]
+
+
 def seed_database(db: Database, rag_engine: RAGEngine, *, force: bool = False) -> dict[str, Any]:
-    """Idempotently seed Aotearoa FinPay Ltd synthetic controls and documents."""
+    """Idempotently seed Aotearoa FinPay Ltd synthetic controls, org contexts, and documents."""
+    if hasattr(db, "list_org_profiles") and not db.list_org_profiles():
+        for prof in SEED_ORG_PROFILES:
+            db.upsert_org_profile(prof)
+
     existing = db.count_documents()
     if existing > 0 and not force:
         return {

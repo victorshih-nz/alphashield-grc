@@ -3,7 +3,14 @@
    Zero-Build · Strict CSP (No inline styles or event attrs) · XSS-Safe (escapeHtml)
    ========================================================================== */
 
+const VIEW_MODE_STORAGE_KEY = "alphashield_view_mode";
+
 const WORKSPACE_META = {
+  screening: {
+    title: "Evidence Screening",
+    subtitle:
+      "Preliminary Red / Amber / Green compliance triage against Organization ISMS Scope (ISO Clause 4–5), Standards & Objective Facts.",
+  },
   agent: {
     title: "Agent Studio",
     subtitle:
@@ -23,6 +30,46 @@ const WORKSPACE_META = {
     title: "Traces & MCP Lab",
     subtitle:
       "Langfuse-style span waterfall with token/cost telemetry & live JSON-RPC 2.0 MCP governance playground.",
+  },
+};
+
+const AUDITOR_WORKSPACE_META = {
+  screening: {
+    title: "Evidence Screening",
+    subtitle:
+      "Preliminary Red / Amber / Green compliance triage against Organization ISMS Scope, Standards & Objective Facts.",
+  },
+  agent: {
+    title: "Audit Q&A",
+    subtitle:
+      "Deep-verify evidence against ISO 27001 and regulatory controls with grounded citations and Human Approval Sign-Off.",
+  },
+  rag: {
+    title: "Evidence Vault",
+    subtitle:
+      "Upload multi-format compliance artifacts, manage control tags, inspect parsed text, and view original source files.",
+  },
+  traces: {
+    title: "Audit Ledger",
+    subtitle:
+      "Filter, review, and export immutable human-approved compliance decisions and follow-up evidence actions.",
+  },
+};
+
+const NAV_LABELS_BY_MODE = {
+  auditor: {
+    screening: { label: "Evidence Screening", hint: "Red · Amber · Green Triage" },
+    agent: { label: "Audit Q&A", hint: "Deep Verify · Sign-Off" },
+    rag: { label: "Evidence Vault", hint: "Upload · Tag · Inspect" },
+    eval: { label: "Golden Eval & Bad Cases", hint: "25-Case Benchmark" },
+    traces: { label: "Audit Ledger", hint: "Filter · Export Checklist" },
+  },
+  engineering: {
+    screening: { label: "Evidence Screening", hint: "AI Triage · ISO Clause 4–5" },
+    agent: { label: "Agent Studio", hint: "LangGraph · SSE · HITL" },
+    rag: { label: "RAG & Rerank Lab", hint: "Hybrid RRF · Vault" },
+    eval: { label: "Golden Eval & Bad Cases", hint: "25-Case Benchmark" },
+    traces: { label: "Traces & MCP Lab", hint: "Waterfall · JSON-RPC" },
   },
 };
 
@@ -106,9 +153,11 @@ const FALLBACK_CONTROL_CODES = [
 const IMAGE_FILE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 
 const GPU_POLL_INTERVAL_MS = 2500;
+const SCREENING_POLL_INTERVAL_MS = 2500;
 
 const state = {
-  activeTab: "agent",
+  activeTab: "screening",
+  viewMode: "auditor",
   role: "auditor",
   health: { status: "loading", model: "connecting…", docs: null, chunks: null, traces: null },
   gpu: {
@@ -116,6 +165,46 @@ const state = {
     pollTimer: null,
     wasBusy: false,
     vaultSyncActive: false,
+  },
+  screening: {
+    items: [],
+    summary: {
+      total: 0,
+      red: 0,
+      amber: 0,
+      green: 0,
+      pending: 0,
+      stale_standard: 0,
+      signed_off: 0,
+      readiness_pct: 0,
+    },
+    standardsVersion: 1,
+    worker: { running: false, done: 0, total: 0, current_doc_id: null, current_title: null },
+    filters: {
+      traffic_light: "",
+      organization: "",
+      control_tag: "",
+      auditor_status: "",
+      search: "",
+    },
+    orgProfiles: [],
+    selectedOrgName: "",
+    openDrawers: new Set(),
+    pollTimer: null,
+    searchDebounce: null,
+    loaded: false,
+    orgProfilesLoaded: false,
+  },
+  ledger: {
+    filters: {
+      control_code: "",
+      posture: "",
+      action_required: "",
+      approved: "",
+      search: "",
+    },
+    searchDebounce: null,
+    knownControls: new Set(),
   },
   agent: {
     threadId: createThreadId(),
@@ -431,11 +520,64 @@ async function apiFetch(url, options = {}) {
 }
 
 /* ==========================================================================
-   Navigation, RBAC Role Switcher & Live Backend Telemetry (/health)
+   Navigation, View Mode Switcher, RBAC Role Switcher & Live Telemetry
    ========================================================================== */
+
+function updateWorkspaceHeader() {
+  const modeMeta =
+    state.viewMode === "auditor" && AUDITOR_WORKSPACE_META[state.activeTab]
+      ? AUDITOR_WORKSPACE_META[state.activeTab]
+      : WORKSPACE_META[state.activeTab];
+  if (!modeMeta) return;
+  const titleEl = $("workspace-title");
+  const subEl = $("workspace-subtitle");
+  if (titleEl) titleEl.textContent = modeMeta.title;
+  if (subEl) subEl.textContent = modeMeta.subtitle;
+}
+
+function setViewMode(mode, { persist = true, skipTabGuard = false } = {}) {
+  const normalized = mode === "engineering" ? "engineering" : "auditor";
+  state.viewMode = normalized;
+  document.body.classList.toggle("mode-auditor", normalized === "auditor");
+
+  if (persist) {
+    try {
+      window.localStorage.setItem(VIEW_MODE_STORAGE_KEY, normalized);
+    } catch {
+      // Ignore storage failures in restricted contexts.
+    }
+  }
+
+  document.querySelectorAll(".view-mode-btn[data-view-mode]").forEach((btn) => {
+    const active = btn.dataset.viewMode === normalized;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+
+  const labelMap = NAV_LABELS_BY_MODE[normalized] || NAV_LABELS_BY_MODE.auditor;
+  document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
+    const tabKey = btn.dataset.tab;
+    const copy = labelMap[tabKey];
+    if (!copy) return;
+    const labelEl = btn.querySelector(".nav-label");
+    const hintEl = btn.querySelector(".nav-hint");
+    if (labelEl) labelEl.textContent = copy.label;
+    if (hintEl) hintEl.textContent = copy.hint;
+  });
+
+  if (!skipTabGuard && normalized === "auditor" && state.activeTab === "eval") {
+    switchTab("screening");
+    return;
+  }
+
+  updateWorkspaceHeader();
+}
 
 function switchTab(tabKey) {
   if (!WORKSPACE_META[tabKey]) return;
+  if (state.viewMode === "auditor" && tabKey === "eval") {
+    tabKey = "screening";
+  }
   state.activeTab = tabKey;
 
   document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
@@ -450,11 +592,16 @@ function switchTab(tabKey) {
     panel.hidden = !active;
   });
 
-  $("workspace-title").textContent = WORKSPACE_META[tabKey].title;
-  $("workspace-subtitle").textContent = WORKSPACE_META[tabKey].subtitle;
+  updateWorkspaceHeader();
 
-  if (tabKey === "agent") {
+  if (tabKey === "screening") {
+    loadScreening({ silent: false });
+    loadOrgProfiles();
+    loadDocumentFacets();
+    triggerScreeningAutoSync();
+  } else if (tabKey === "agent") {
     triggerGpuPrewarm();
+    triggerScreeningAutoSync();
   } else if (tabKey === "rag") {
     loadDocuments();
     loadGpuStatus();
@@ -469,6 +616,7 @@ function switchTab(tabKey) {
   } else if (tabKey === "traces") {
     loadTraces();
     loadAuditDecisions();
+    loadDocumentFacets();
     if (!state.mcp.loaded) {
       mcpListTools({ silent: true });
     }
@@ -501,6 +649,10 @@ function setRole(role) {
   if (hitlRole) hitlRole.textContent = state.role;
   const hitlWarn = $("hitl-rbac-warning");
   if (hitlWarn) hitlWarn.hidden = !isReadOnly;
+
+  document.querySelectorAll(".scr-rbac-warning").forEach((el) => {
+    el.hidden = !isReadOnly;
+  });
 
   const mcpRoleSelect = $("mcp-role-select");
   if (mcpRoleSelect) mcpRoleSelect.value = state.role;
@@ -645,18 +797,22 @@ async function loadGpuStatus({ syncVault = false } = {}) {
       (d) => d.ingest_status === "queued" || d.ingest_status === "parsing_vlm"
     );
 
+    const wasBusy = state.gpu.wasBusy;
     if (gpuBusy || (state.gpu.vaultSyncActive && hasPendingDocs)) {
       state.gpu.wasBusy = true;
       scheduleGpuPoll(GPU_POLL_INTERVAL_MS);
     } else {
       stopGpuPoll();
-      if (state.gpu.wasBusy || state.gpu.vaultSyncActive) {
+      if (wasBusy || state.gpu.vaultSyncActive) {
         state.gpu.wasBusy = false;
         state.gpu.vaultSyncActive = false;
         if (!syncVault) {
           await loadDocuments({ silent: true, refreshSelectedIfChanged: true, skipGpuTrigger: true });
         }
         refreshHealth();
+        if (wasBusy && (state.activeTab === "screening" || state.activeTab === "agent")) {
+          triggerScreeningAutoSync();
+        }
       }
     }
   } catch {
@@ -684,6 +840,874 @@ function triggerGpuPrewarm() {
     .catch(() => {
       // Silent fire-and-forget pre-warm on Tab 1 focus.
     });
+}
+
+/* ==========================================================================
+   TAB 0: EVIDENCE SCREENING & ORGANIZATION CONTEXT (ISO CLAUSE 4-5)
+   ========================================================================== */
+
+function stopScreeningPoll() {
+  if (state.screening.pollTimer !== null) {
+    window.clearTimeout(state.screening.pollTimer);
+    state.screening.pollTimer = null;
+  }
+}
+
+function scheduleScreeningPoll(delayMs = SCREENING_POLL_INTERVAL_MS) {
+  stopScreeningPoll();
+  state.screening.pollTimer = window.setTimeout(() => {
+    state.screening.pollTimer = null;
+    loadScreening({ silent: true });
+  }, delayMs);
+}
+
+function defaultActionForTrafficLight(light) {
+  const l = String(light || "").toLowerCase().trim();
+  if (l === "green") return "none_compliant";
+  if (l === "amber") return "supplement_evidence";
+  if (l === "red") return "remediate_conflict";
+  return "further_review";
+}
+
+function buildScreeningQueryParams() {
+  const f = state.screening.filters;
+  const params = new URLSearchParams();
+  if (f.traffic_light) params.set("traffic_light", f.traffic_light);
+  if (f.organization) params.set("organization", f.organization);
+  if (f.control_tag) params.set("control_tag", f.control_tag);
+  if (f.auditor_status) params.set("auditor_status", f.auditor_status);
+  if (f.search && f.search.trim()) params.set("search", f.search.trim());
+  return params;
+}
+
+function updateScreeningExportLink() {
+  const link = $("btn-export-screening-csv");
+  if (!link) return;
+  const qs = buildScreeningQueryParams().toString();
+  link.href = qs ? `/api/screening/export.csv?${qs}` : "/api/screening/export.csv";
+}
+
+function updateScreeningWorkerPill(worker) {
+  const pill = $("screening-worker-pill");
+  if (!pill) return;
+  const w = worker || state.screening.worker || {};
+  state.screening.worker = {
+    running: Boolean(w.running),
+    done: Number(w.done || 0),
+    total: Number(w.total || 0),
+    current_doc_id: w.current_doc_id || null,
+    current_title: w.current_title || null,
+  };
+
+  if (state.screening.worker.running) {
+    pill.className = "pill pill-blue mono is-pulsing";
+    pill.textContent =
+      state.screening.worker.total > 0
+        ? `Screening ${state.screening.worker.done}/${state.screening.worker.total}…`
+        : "Screening…";
+    pill.title = state.screening.worker.current_title
+      ? `Currently screening: ${state.screening.worker.current_title}`
+      : "Background preliminary evidence screening in progress";
+  } else {
+    pill.className = "pill pill-grey mono";
+    pill.textContent = "Idle";
+    pill.title = "Preliminary evidence screening worker is idle";
+  }
+}
+
+function syncScreeningKpiHighlights() {
+  const grid = $("screening-kpi-grid");
+  if (!grid) return;
+  const activeLight = state.screening.filters.traffic_light || "";
+  const activeAuditor = state.screening.filters.auditor_status || "";
+
+  grid.querySelectorAll(".scr-kpi-card").forEach((card) => {
+    const kpiLight = card.dataset.kpiFilterLight || "";
+    const kpiAuditor = card.dataset.kpiFilterAuditor || "";
+    const isReset = card.dataset.kpiFilterReset === "true";
+    let isActive = false;
+    if (isReset) {
+      isActive = !activeLight && !activeAuditor;
+    } else if (kpiLight) {
+      isActive = activeLight === kpiLight;
+    } else if (kpiAuditor) {
+      isActive = activeAuditor === kpiAuditor && !activeLight;
+    }
+    card.classList.toggle("is-filter-active", isActive);
+  });
+}
+
+function renderScreeningSummary() {
+  const s = state.screening.summary || {};
+  const total = Number(s.total || 0);
+  const red = Number(s.red || 0);
+  const amber = Number(s.amber || 0);
+  const green = Number(s.green || 0);
+  const pending = Number(s.pending || 0);
+  const stale = Number(s.stale_standard || 0);
+  const signed = Number(s.signed_off || 0);
+  const readiness = Math.max(0, Math.min(100, Math.round(Number(s.readiness_pct || 0))));
+
+  const stdEl = $("screening-std-ver");
+  if (stdEl) stdEl.textContent = `Standards Rev #${state.screening.standardsVersion || 1}`;
+
+  const readinessEl = $("scr-kpi-readiness");
+  if (readinessEl) readinessEl.textContent = `${readiness}%`;
+  const progEl = $("scr-readiness-progress");
+  if (progEl) progEl.value = readiness;
+  const totalSub = $("scr-kpi-total-sub");
+  if (totalSub) totalSub.textContent = `${total} document${total === 1 ? "" : "s"}`;
+
+  const redEl = $("scr-kpi-red");
+  if (redEl) redEl.textContent = formatNum(red);
+  const amberEl = $("scr-kpi-amber");
+  if (amberEl) amberEl.textContent = formatNum(amber);
+  const greenEl = $("scr-kpi-green");
+  if (greenEl) greenEl.textContent = formatNum(green);
+  const pendingEl = $("scr-kpi-pending");
+  if (pendingEl) pendingEl.textContent = formatNum(pending + stale);
+  const staleSub = $("scr-kpi-stale-sub");
+  if (staleSub) {
+    staleSub.textContent = stale > 0 ? `${pending} pending · ${stale} stale std` : "Awaiting triage";
+  }
+  const signedEl = $("scr-kpi-signed");
+  if (signedEl) signedEl.textContent = formatNum(signed);
+
+  const navBadge = $("nav-screening-badge");
+  if (navBadge) {
+    const alertCount = red + pending;
+    navBadge.textContent = String(alertCount);
+    navBadge.hidden = alertCount <= 0;
+  }
+
+  syncScreeningKpiHighlights();
+}
+
+function populateScreeningFilterFacets(items = []) {
+  const orgSet = new Set();
+  const ctrlSet = new Set();
+
+  for (const p of state.screening.orgProfiles || []) {
+    if (p && p.org_name) orgSet.add(p.org_name);
+  }
+  for (const item of items || []) {
+    if (item.organization) orgSet.add(item.organization);
+    for (const c of [...(item.control_tags || []), ...(item.mapped_controls || [])]) {
+      if (c) ctrlSet.add(c);
+    }
+  }
+
+  const mergeSelect = (id, incomingValues, emptyLabel) => {
+    const sel = $(id);
+    if (!sel) return;
+    const prev = sel.value;
+    const existing = new Set(
+      [...sel.options].map((o) => o.value).filter((v) => Boolean(v))
+    );
+    for (const v of incomingValues) existing.add(v);
+    const sorted = [...existing].sort((a, b) => a.localeCompare(b));
+    sel.innerHTML =
+      `<option value="">${escapeHtml(emptyLabel)}</option>` +
+      sorted.map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join("");
+    if (sorted.includes(prev)) sel.value = prev;
+  };
+
+  if (orgSet.size) mergeSelect("scr-filter-org", orgSet, "All Organizations");
+  if (ctrlSet.size) mergeSelect("scr-filter-control", ctrlSet, "All Controls");
+}
+
+function renderTrafficLightPill(item) {
+  const light = String(item.traffic_light || "pending").toLowerCase().trim();
+  const status = String(item.screening_status || "pending").toLowerCase().trim();
+  if (status === "running") {
+    return '<span class="pill pill-blue is-pulsing">SCREENING…</span>';
+  }
+  if (status === "failed") {
+    return '<span class="pill pill-red">FAILED · Retry Needed</span>';
+  }
+  if (light === "red") {
+    return '<span class="pill pill-red">RED · Action Required</span>';
+  }
+  if (light === "amber") {
+    return '<span class="pill pill-amber">AMBER · Needs Supplement</span>';
+  }
+  if (light === "green") {
+    return '<span class="pill pill-green">GREEN · Ready for Sign-Off</span>';
+  }
+  return '<span class="pill pill-grey">PENDING</span>';
+}
+
+function renderAuditorReviewPill(auditorStatus) {
+  const st = String(auditorStatus || "pending").toLowerCase().trim();
+  if (st === "approved") {
+    return '<span class="pill pill-green">Auditor Approved</span>';
+  }
+  if (st === "rejected") {
+    return '<span class="pill pill-red">Auditor Rejected</span>';
+  }
+  return '<span class="pill pill-subtle">Awaiting Sign-Off</span>';
+}
+
+function renderScreeningList() {
+  const listEl = $("screening-list");
+  const countEl = $("scr-filter-count");
+  if (!listEl) return;
+
+  const items = state.screening.items || [];
+  if (countEl) {
+    countEl.textContent = `${items.length} item${items.length === 1 ? "" : "s"}`;
+  }
+
+  if (!items.length) {
+    const f = state.screening.filters;
+    const hasFilter = Boolean(f.traffic_light || f.organization || f.control_tag || f.auditor_status || f.search);
+    listEl.innerHTML = hasFilter
+      ? `<div class="empty-state">
+          <div class="empty-title">No Evidence Matches Current Filters</div>
+          <p class="empty-copy">Adjust or reset your Traffic Light, Organization, Control Tag, or Search filters to view all uploaded evidence.</p>
+        </div>`
+      : `<div class="empty-state">
+          <div class="empty-title">No Evidence Uploaded Yet</div>
+          <p class="empty-copy">Upload compliance evidence in the Evidence Vault tab to run automatic Red / Amber / Green preliminary screening.</p>
+        </div>`;
+    return;
+  }
+
+  const isReadOnly = state.role === "read_only";
+
+  listEl.innerHTML = items
+    .map((item) => {
+      const docId = item.doc_id || "";
+      const lightRaw = String(item.traffic_light || "pending").toLowerCase().trim();
+      const light = ["red", "amber", "green", "pending"].includes(lightRaw) ? lightRaw : "pending";
+      const screenStatus = String(item.screening_status || "pending").toLowerCase().trim();
+      const isStale = screenStatus === "stale_standard";
+      const audStatus = String(item.auditor_status || "pending").toLowerCase().trim();
+      const isReviewed = audStatus === "approved" || audStatus === "rejected";
+      const drawerOpen = state.screening.openDrawers.has(docId);
+
+      const title = item.title || item.filename || docId;
+      const filename = item.filename || "";
+      const extBadge = renderExtractionBadge(item.extraction_method, item.ingest_status || "indexed", {
+        compact: true,
+      });
+      const orgPill = item.organization
+        ? `<span class="pill pill-blue pill-xs">${escapeHtml(item.organization)}</span>`
+        : "";
+
+      const tagSet = [];
+      const seenTags = new Set();
+      for (const t of [...(item.mapped_controls || []), ...(item.control_tags || [])]) {
+        const clean = String(t || "").trim();
+        if (!clean) continue;
+        const key = clean.toUpperCase();
+        if (!seenTags.has(key)) {
+          seenTags.add(key);
+          tagSet.push(clean);
+        }
+      }
+      const tagPills = tagSet
+        .slice(0, 6)
+        .map((t) => `<span class="pill pill-violet pill-xs mono">${escapeHtml(t)}</span>`)
+        .join("");
+      const moreTags =
+        tagSet.length > 6
+          ? `<span class="pill pill-grey pill-xs mono">+${escapeHtml(tagSet.length - 6)}</span>`
+          : "";
+
+      const uploadedLabel = item.uploaded_at ? `Uploaded ${formatDateTime(item.uploaded_at)}` : "";
+      const screenedLabel = item.screened_at ? `Screened ${formatDateTime(item.screened_at)}` : "Not screened yet";
+      const modelLabel = item.model_used
+        ? `<span class="eng-only mono">· ${escapeHtml(item.model_used)}</span>`
+        : "";
+
+      const reasonText =
+        item.summary_reason ||
+        (screenStatus === "running"
+          ? "Screening in progress — evaluating uploaded artifact against Organization ISMS Scope and active compliance standards…"
+          : "Queued for preliminary compliance triage. Click Screen Pending or Re-Screen to evaluate immediately.");
+
+      const findings = Array.isArray(item.objective_findings)
+        ? item.objective_findings.filter((x) => String(x || "").trim())
+        : [];
+      const findingsHtml = findings.length
+        ? `<div class="scr-section">
+            <span class="scr-section-label">Objective Facts Observed</span>
+            <ul class="scr-findings-list">
+              ${findings.map((f) => `<li>${escapeHtml(f)}</li>`).join("")}
+            </ul>
+          </div>`
+        : "";
+
+      const suggestedAct = item.suggested_action || defaultActionForTrafficLight(light);
+      const actBadgeCls =
+        suggestedAct === "none_compliant"
+          ? "pill-green"
+          : suggestedAct === "remediate_conflict"
+          ? "pill-red"
+          : "pill-amber";
+      const standards = Array.isArray(item.referenced_standards)
+        ? item.referenced_standards.filter((s) => String(s || "").trim())
+        : [];
+      const standardsHtml = standards.length
+        ? `<div class="scr-standards-row">
+            <span class="muted-sm">Standards:</span>
+            ${standards
+              .map((st) => `<span class="pill pill-subtle pill-xs mono">${escapeHtml(st)}</span>`)
+              .join("")}
+          </div>`
+        : "";
+
+      const adviceText =
+        item.remediation_advice ||
+        (light === "green"
+          ? "Evidence satisfies control expectations. Review objective facts and record auditor sign-off."
+          : "Awaiting detailed remediation guidance once screening completes.");
+
+      const reviewedBannerHtml = isReviewed
+        ? `<div class="scr-reviewed-banner ${audStatus === "approved" ? "is-approved" : "is-rejected"}">
+            <div>
+              <strong>${audStatus === "approved" ? "Approved" : "Rejected"}</strong> by
+              <span class="mono">${escapeHtml(item.auditor_reviewer || "auditor")}</span>
+              ${item.reviewed_at ? `on <span class="mono">${escapeHtml(formatDateTime(item.reviewed_at))}</span>` : ""}
+              ${item.decision_id ? `· Decision ID <span class="mono">${escapeHtml(item.decision_id)}</span>` : ""}
+            </div>
+            <div>
+              Final Posture: <span class="mono">${escapeHtml(item.auditor_posture || light)}</span>
+              · Action: <strong>${escapeHtml(formatActionLabel(item.auditor_action || suggestedAct))}</strong>
+              ${item.auditor_note ? `· Note: ${escapeHtml(item.auditor_note)}` : ""}
+            </div>
+          </div>`
+        : "";
+
+      const selectedPosture = item.auditor_posture || "";
+      const selectedAction = item.auditor_action || suggestedAct;
+      const defaultReviewer = item.auditor_reviewer || "alice.auditor@alphashield.nz";
+      const defaultNote = item.auditor_note || "";
+
+      const postureOptions = [
+        ["", "Accept AI Suggestion (default)"],
+        ["green", "green — Compliant (Auditor Verified)"],
+        ["design_adequate", "design_adequate — Adequate (Pending)"],
+        ["insufficient_evidence", "insufficient_evidence — Missing Proof"],
+        ["evidence_stale", "evidence_stale — Expired / Overdue"],
+        ["ineffective", "ineffective — Policy / Law Conflict"],
+        ["review_required", "review_required — Escalate / Quarantine"],
+      ]
+        .map(
+          ([val, lbl]) =>
+            `<option value="${escapeHtml(val)}"${selectedPosture === val ? " selected" : ""}>${escapeHtml(lbl)}</option>`
+        )
+        .join("");
+
+      const actionOptions = [
+        ["none_compliant", "None — Compliant (Evidence Verified)"],
+        ["supplement_evidence", "Supplement Evidence (Additional Proof Required)"],
+        ["replace_stale_evidence", "Replace Stale Evidence (Refresh Expired Artifact)"],
+        ["remediate_conflict", "Remediate Policy Conflict (Open CAPA)"],
+        ["further_review", "Further Review (Escalate / Re-verify)"],
+      ]
+        .map(
+          ([val, lbl]) =>
+            `<option value="${escapeHtml(val)}"${selectedAction === val ? " selected" : ""}>${escapeHtml(lbl)}</option>`
+        )
+        .join("");
+
+      const decisionBtnLabel = drawerOpen
+        ? "Close Sign-Off"
+        : isReviewed
+        ? "Edit Auditor Decision"
+        : "Auditor Decision";
+
+      return `
+        <article class="screening-card is-light-${escapeHtml(light)}" data-screening-doc-id="${escapeHtml(docId)}">
+          <div class="scr-card-head">
+            <div class="scr-card-title-block">
+              <div class="scr-card-title-row">
+                ${renderTrafficLightPill(item)}
+                <h3 class="scr-card-title">${escapeHtml(title)}</h3>
+              </div>
+              <div class="scr-card-badges">
+                ${filename ? `<span class="pill pill-grey pill-xs mono">${escapeHtml(filename)}</span>` : ""}
+                ${extBadge}
+                ${orgPill}
+                ${tagPills}
+                ${moreTags}
+              </div>
+            </div>
+
+            <div class="scr-card-head-right">
+              <div class="scr-card-status-row">
+                ${isStale ? '<span class="pill pill-amber">Stale · New Standard</span>' : ""}
+                ${renderAuditorReviewPill(audStatus)}
+              </div>
+              <div class="scr-card-timestamps mono">
+                ${uploadedLabel ? `<span>${escapeHtml(uploadedLabel)}</span>` : ""}
+                <span>· ${escapeHtml(screenedLabel)}</span>
+                ${modelLabel}
+              </div>
+            </div>
+          </div>
+
+          <div class="scr-card-body">
+            <div class="scr-section">
+              <span class="scr-section-label">Assessment &amp; Reason</span>
+              <p class="scr-reason-text">${escapeHtml(reasonText)}</p>
+            </div>
+
+            ${findingsHtml}
+
+            <div class="scr-guidance-box is-tone-${escapeHtml(light)}">
+              <div class="scr-guidance-head">
+                <span class="scr-section-label">Recommended Next Step (Evidence Guidance)</span>
+                <span class="pill ${actBadgeCls} pill-xs">${escapeHtml(formatActionLabel(suggestedAct))}</span>
+              </div>
+              <p class="scr-guidance-text">${escapeHtml(adviceText)}</p>
+              ${standardsHtml}
+            </div>
+          </div>
+
+          <div class="scr-card-actions">
+            <div class="scr-actions-left">
+              <button type="button" class="btn btn-secondary btn-xs" data-scr-view-raw="${escapeHtml(docId)}">View Original</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-scr-deep-verify="${escapeHtml(docId)}">Deep-Verify in Audit Q&amp;A</button>
+              <button type="button" class="btn btn-ghost btn-xs" data-scr-rescreen="${escapeHtml(docId)}">Re-Screen</button>
+            </div>
+            <div class="scr-actions-right">
+              <button type="button" class="btn ${drawerOpen ? "btn-secondary" : "btn-primary"} btn-xs" data-scr-toggle-signoff="${escapeHtml(docId)}" aria-expanded="${drawerOpen ? "true" : "false"}">${escapeHtml(decisionBtnLabel)}</button>
+            </div>
+          </div>
+
+          <div class="scr-signoff-drawer" data-scr-drawer="${escapeHtml(docId)}"${drawerOpen ? "" : " hidden"}>
+            ${reviewedBannerHtml}
+            <div class="alert-inline alert-warn scr-rbac-warning"${isReadOnly ? "" : " hidden"}>
+              Active role is <strong>read_only</strong>. Recording an auditor sign-off will be blocked by live RBAC enforcement (HTTP 403). Switch to <strong>auditor</strong> in the sidebar to approve or reject.
+            </div>
+            <div class="scr-signoff-form" data-scr-form="${escapeHtml(docId)}">
+              <div class="scr-signoff-grid">
+                <div class="field-group">
+                  <label class="field-label">Final Posture (Override)</label>
+                  <select class="select-input mono" data-scr-field="posture">
+                    ${postureOptions}
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label">Evidence Action</label>
+                  <select class="select-input" data-scr-field="action">
+                    ${actionOptions}
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label">Reviewer Identity</label>
+                  <input type="text" class="input-text" data-scr-field="reviewer" value="${escapeHtml(defaultReviewer)}" placeholder="auditor@company.com">
+                </div>
+                <div class="field-group">
+                  <label class="field-label">Auditor Justification / Note</label>
+                  <input type="text" class="input-text" data-scr-field="note" value="${escapeHtml(defaultNote)}" placeholder="Record objective audit justification or follow-up instructions…">
+                </div>
+              </div>
+              <div class="scr-signoff-error" data-scr-error="${escapeHtml(docId)}" hidden></div>
+              <div class="scr-signoff-actions">
+                <button type="button" class="btn btn-success btn-xs" data-scr-decision="approve" data-doc-id="${escapeHtml(docId)}">Approve &amp; Record</button>
+                <button type="button" class="btn btn-danger btn-xs" data-scr-decision="reject" data-doc-id="${escapeHtml(docId)}">Reject &amp; Flag</button>
+              </div>
+            </div>
+          </div>
+        </article>`;
+    })
+    .join("");
+}
+
+async function loadScreening({ silent = false } = {}) {
+  updateScreeningExportLink();
+  const qs = buildScreeningQueryParams().toString();
+  const url = qs ? `/api/screening?${qs}` : "/api/screening";
+
+  try {
+    const data = await apiFetch(url);
+    const items = Array.isArray(data.items) ? data.items : [];
+    state.screening.items = items;
+    state.screening.summary = data.summary || state.screening.summary;
+    state.screening.standardsVersion = data.standards_version ?? state.screening.standardsVersion;
+    state.screening.loaded = true;
+
+    updateScreeningWorkerPill(data.worker);
+    renderScreeningSummary();
+    populateScreeningFilterFacets(items);
+
+    const listEl = $("screening-list");
+    const typingInsideList = Boolean(
+      silent &&
+        listEl &&
+        document.activeElement &&
+        listEl.contains(document.activeElement) &&
+        ["INPUT", "SELECT", "TEXTAREA"].includes(document.activeElement.tagName)
+    );
+
+    if (!typingInsideList) {
+      renderScreeningList();
+    } else {
+      const countEl = $("scr-filter-count");
+      if (countEl) countEl.textContent = `${items.length} item${items.length === 1 ? "" : "s"}`;
+    }
+
+    if (data.worker && data.worker.running) {
+      scheduleScreeningPoll(SCREENING_POLL_INTERVAL_MS);
+    } else {
+      stopScreeningPoll();
+    }
+  } catch (err) {
+    stopScreeningPoll();
+    if (!silent) {
+      const listEl = $("screening-list");
+      if (listEl) {
+        listEl.innerHTML = `<div class="empty-compact">Failed to load preliminary evidence screening: ${escapeHtml(err.message)}</div>`;
+      }
+    }
+  }
+}
+
+function triggerScreeningAutoSync() {
+  fetch("/api/screening/auto-sync", { method: "POST" })
+    .then((resp) => (resp.ok ? resp.json() : null))
+    .then((data) => {
+      if (!data) return;
+      if (data.standards_version !== undefined) {
+        state.screening.standardsVersion = data.standards_version;
+        const stdEl = $("screening-std-ver");
+        if (stdEl) stdEl.textContent = `Standards Rev #${data.standards_version}`;
+      }
+      if (data.prewarm && data.prewarm.status) {
+        const busy = applyGpuStatus(data.prewarm.status);
+        if (busy) {
+          state.gpu.wasBusy = true;
+          scheduleGpuPoll(GPU_POLL_INTERVAL_MS);
+        }
+      }
+      if (data.worker) {
+        updateScreeningWorkerPill(data.worker);
+      }
+      const queued = Number(data.queued_docs || 0);
+      const stale = Number(data.stale_docs || 0);
+      if ((data.worker && data.worker.running) || queued > 0 || stale > 0) {
+        if (state.activeTab === "screening") {
+          loadScreening({ silent: true });
+        } else {
+          scheduleScreeningPoll(1200);
+        }
+      }
+    })
+    .catch(() => {
+      // Silent fire-and-forget auto-sync on tab switch.
+    });
+}
+
+async function runScreeningBatch({ docId = null, force = false, triggerBtn = null } = {}) {
+  const prevLabel = triggerBtn ? triggerBtn.textContent : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = "Queuing…";
+  }
+
+  try {
+    const body = { force: Boolean(force) };
+    if (docId) body.doc_id = docId;
+    const res = await apiFetch("/api/screening/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (res && res.worker) {
+      updateScreeningWorkerPill(res.worker);
+    }
+    const queued = Number((res && res.queued_docs) || 0);
+    if (queued > 0) {
+      showToast(
+        docId
+          ? "Queued document for fresh preliminary screening."
+          : `Queued ${queued} document${queued === 1 ? "" : "s"} for preliminary screening.`,
+        "info"
+      );
+      await loadScreening({ silent: true });
+      scheduleScreeningPoll(1200);
+    } else {
+      showToast("All matching documents are already screened and up to date.", "info");
+      await loadScreening({ silent: true });
+    }
+  } catch (err) {
+    showToast(`Screening request failed: ${err.message}`, "error");
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.disabled = false;
+      triggerBtn.textContent = prevLabel;
+    }
+  }
+}
+
+async function submitScreeningDecision(docId, approved, formEl, triggerBtn = null) {
+  if (!docId || !formEl) return;
+  const postureSel = formEl.querySelector('[data-scr-field="posture"]');
+  const actionSel = formEl.querySelector('[data-scr-field="action"]');
+  const reviewerInput = formEl.querySelector('[data-scr-field="reviewer"]');
+  const noteInput = formEl.querySelector('[data-scr-field="note"]');
+  const errorEl = formEl.querySelector(".scr-signoff-error");
+
+  const final_posture_override = postureSel && postureSel.value ? postureSel.value : null;
+  const action_required = (actionSel && actionSel.value) || null;
+  const reviewer = (reviewerInput && reviewerInput.value.trim()) || "alice.auditor@alphashield.nz";
+  const note =
+    (noteInput && noteInput.value.trim()) ||
+    (approved ? "Approved after preliminary evidence review." : "Rejected pending remediation or replacement evidence.");
+
+  const actionBtns = [...formEl.querySelectorAll("[data-scr-decision]")];
+  actionBtns.forEach((b) => {
+    b.disabled = true;
+  });
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = "";
+  }
+
+  try {
+    const res = await apiFetch(`/api/screening/${encodeURIComponent(docId)}/decision`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        approved: Boolean(approved),
+        reviewer,
+        note,
+        role: state.role,
+        final_posture_override,
+        action_required,
+      }),
+    });
+    const decId = res && res.decision && res.decision.id ? ` (${res.decision.id})` : "";
+    showToast(
+      approved ? `Auditor approval recorded${decId}.` : `Evidence rejected & flagged${decId}.`,
+      approved ? "success" : "warn"
+    );
+    await loadScreening({ silent: false });
+    loadAuditDecisions();
+    refreshHealth();
+  } catch (err) {
+    const isForbidden = err.status === 403 || String(err.message || "").toUpperCase().includes("PERMISSION");
+    const msg = isForbidden
+      ? `RBAC Blocked (HTTP 403): ${err.message}. Switch active role to "auditor" in the sidebar to submit sign-off.`
+      : `Failed to record decision: ${err.message}`;
+    if (errorEl) {
+      errorEl.textContent = msg;
+      errorEl.hidden = false;
+    }
+    showToast(msg, isForbidden ? "warn" : "error");
+    actionBtns.forEach((b) => {
+      b.disabled = false;
+    });
+    if (triggerBtn) triggerBtn.focus();
+  }
+}
+
+function selectOrInsertOption(selectEl, value) {
+  if (!selectEl || !value) return;
+  const hasOpt = [...selectEl.options].some((o) => o.value === value);
+  if (!hasOpt) {
+    const opt = document.createElement("option");
+    opt.value = value;
+    opt.textContent = value;
+    selectEl.appendChild(opt);
+  }
+  selectEl.value = value;
+}
+
+function deepVerifyFromScreening(docId) {
+  const item = state.screening.items.find((x) => x.doc_id === docId);
+  if (!item) return;
+
+  const title = item.title || item.filename || docId;
+  const filename = item.filename || "";
+  const controls = [...new Set([...(item.mapped_controls || []), ...(item.control_tags || [])])].filter(Boolean);
+  const controlText = controls.length ? ` against control ${controls.slice(0, 3).join(", ")}` : "";
+  const query = `Deep-verify evidence "${title}"${filename && filename !== title ? ` (${filename})` : ""}${controlText}: confirm objective facts, check alignment with standards and organization scope, and advise final compliance posture.`;
+
+  switchTab("agent");
+
+  const queryEl = $("agent-query");
+  if (queryEl) {
+    queryEl.value = query;
+  }
+
+  const orgSel = $("agent-org-filter");
+  if (orgSel) {
+    if (item.organization) {
+      selectOrInsertOption(orgSel, item.organization);
+    } else {
+      orgSel.value = "";
+    }
+  }
+
+  const tagSel = $("agent-tag-filter");
+  if (tagSel) {
+    if (controls.length) {
+      selectOrInsertOption(tagSel, controls[0]);
+    } else {
+      tagSel.value = "";
+    }
+  }
+
+  if (queryEl) {
+    queryEl.focus();
+    queryEl.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+  showToast(`Loaded "${title}" into Audit Q&A for deep verification.`, "info");
+}
+
+function fillOrgProfileForm(profile) {
+  const nameEl = $("org-profile-name");
+  const visionEl = $("org-profile-vision");
+  const scopeEl = $("org-profile-scope");
+  const indEl = $("org-profile-industry");
+  const jurEl = $("org-profile-jurisdiction");
+  const riskEl = $("org-profile-risk");
+  const assetsEl = $("org-profile-assets");
+  const updatedEl = $("org-profile-updated");
+  const pillEl = $("org-context-active-pill");
+
+  if (!profile) {
+    if (nameEl) nameEl.value = "";
+    if (visionEl) visionEl.value = "";
+    if (scopeEl) scopeEl.value = "";
+    if (indEl) indEl.value = "";
+    if (jurEl) jurEl.value = "";
+    if (riskEl) riskEl.value = "";
+    if (assetsEl) assetsEl.value = "";
+    if (updatedEl) updatedEl.textContent = "New profile";
+    if (pillEl) pillEl.textContent = "New Organization";
+    return;
+  }
+
+  if (nameEl) nameEl.value = profile.org_name || "";
+  if (visionEl) visionEl.value = profile.vision || "";
+  if (scopeEl) scopeEl.value = profile.isms_scope || "";
+  if (indEl) indEl.value = profile.industry || "";
+  if (jurEl) jurEl.value = profile.jurisdiction || "";
+  if (riskEl) riskEl.value = profile.risk_appetite || "";
+  if (assetsEl) assetsEl.value = profile.key_assets || "";
+  if (updatedEl) {
+    updatedEl.textContent = profile.updated_at ? `Updated ${formatDateTime(profile.updated_at)}` : "";
+  }
+  if (pillEl) pillEl.textContent = profile.org_name || "Organization";
+}
+
+async function loadOrgProfiles() {
+  const sel = $("org-profile-select");
+  try {
+    const data = await apiFetch("/api/org-profiles");
+    const items = Array.isArray(data.items) ? data.items : [];
+    state.screening.orgProfiles = items;
+    state.screening.orgProfilesLoaded = true;
+
+    if (sel) {
+      const optionsHtml = items
+        .map((p) => `<option value="${escapeHtml(p.org_name)}">${escapeHtml(p.org_name)}</option>`)
+        .join("");
+      sel.innerHTML = `${optionsHtml}<option value="__new__">+ New Organization</option>`;
+    }
+
+    let selected = items.find((p) => p.org_name === state.screening.selectedOrgName) || items[0] || null;
+    if (selected) {
+      state.screening.selectedOrgName = selected.org_name;
+      if (sel) sel.value = selected.org_name;
+      fillOrgProfileForm(selected);
+    } else {
+      if (sel) sel.value = "__new__";
+      fillOrgProfileForm(null);
+    }
+
+    populateScreeningFilterFacets(state.screening.items);
+  } catch {
+    const pillEl = $("org-context-active-pill");
+    if (pillEl && !state.screening.orgProfilesLoaded) {
+      pillEl.textContent = "Context Unavailable";
+    }
+  }
+}
+
+async function handleOrgProfileSubmit(event) {
+  event.preventDefault();
+  const orgName = ($("org-profile-name") && $("org-profile-name").value.trim()) || "";
+  if (!orgName) {
+    showToast("Please enter an Organization Name.", "warn");
+    return;
+  }
+
+  const btn = $("btn-save-org-profile");
+  const payload = {
+    vision: ($("org-profile-vision") && $("org-profile-vision").value.trim()) || "",
+    isms_scope: ($("org-profile-scope") && $("org-profile-scope").value.trim()) || "",
+    industry: ($("org-profile-industry") && $("org-profile-industry").value.trim()) || "",
+    jurisdiction: ($("org-profile-jurisdiction") && $("org-profile-jurisdiction").value.trim()) || "",
+    risk_appetite: ($("org-profile-risk") && $("org-profile-risk").value.trim()) || "",
+    key_assets: ($("org-profile-assets") && $("org-profile-assets").value.trim()) || "",
+    rescreen: Boolean($("org-profile-rescreen") && $("org-profile-rescreen").checked),
+  };
+
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "Saving…";
+  }
+
+  try {
+    const res = await apiFetch(`/api/org-profiles/${encodeURIComponent(orgName)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    state.screening.selectedOrgName = orgName;
+    await loadOrgProfiles();
+    const rescreenMsg = res && res.rescreen_triggered ? " Re-screening queued." : "";
+    showToast(`Saved ISO Clause 4–5 context for ${orgName}.${rescreenMsg}`, "success");
+    if (res && res.rescreen_triggered) {
+      await loadScreening({ silent: true });
+      scheduleScreeningPoll(1200);
+    }
+  } catch (err) {
+    showToast(`Failed to save organization context: ${err.message}`, "error");
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "Save Context";
+    }
+  }
+}
+
+function applyScreeningFiltersFromInputs({ immediate = true } = {}) {
+  state.screening.filters.traffic_light = ($("scr-filter-light") && $("scr-filter-light").value) || "";
+  state.screening.filters.organization = ($("scr-filter-org") && $("scr-filter-org").value) || "";
+  state.screening.filters.control_tag = ($("scr-filter-control") && $("scr-filter-control").value) || "";
+  state.screening.filters.auditor_status = ($("scr-filter-auditor") && $("scr-filter-auditor").value) || "";
+  state.screening.filters.search = ($("scr-filter-search") && $("scr-filter-search").value) || "";
+  syncScreeningKpiHighlights();
+  updateScreeningExportLink();
+  if (immediate) {
+    loadScreening({ silent: false });
+  }
+}
+
+function resetScreeningFilters() {
+  state.screening.filters = {
+    traffic_light: "",
+    organization: "",
+    control_tag: "",
+    auditor_status: "",
+    search: "",
+  };
+  if ($("scr-filter-light")) $("scr-filter-light").value = "";
+  if ($("scr-filter-org")) $("scr-filter-org").value = "";
+  if ($("scr-filter-control")) $("scr-filter-control").value = "";
+  if ($("scr-filter-auditor")) $("scr-filter-auditor").value = "";
+  if ($("scr-filter-search")) $("scr-filter-search").value = "";
+  syncScreeningKpiHighlights();
+  updateScreeningExportLink();
+  loadScreening({ silent: false });
 }
 
 /* ==========================================================================
@@ -1897,6 +2921,19 @@ async function loadDocumentFacets() {
     populate("agent-tag-filter", tags, "Control: All");
     populate("rag-org-filter", orgs, "All Organizations");
     populate("rag-tag-filter", tags, "All Controls");
+
+    const allOrgs = [
+      ...new Set([
+        ...orgs,
+        ...(state.screening.orgProfiles || []).map((p) => p.org_name).filter(Boolean),
+      ]),
+    ].sort((a, b) => a.localeCompare(b));
+    populate("scr-filter-org", allOrgs, "All Organizations");
+    populate("scr-filter-control", tags, "All Controls");
+
+    for (const t of tags) state.ledger.knownControls.add(t);
+    const ledgerCtrls = [...state.ledger.knownControls].sort((a, b) => a.localeCompare(b));
+    populate("ledger-filter-control", ledgerCtrls, "Control: All");
   } catch {
     // Ignore facet load error if offline.
   }
@@ -2214,7 +3251,22 @@ async function openRawDocumentViewer(docId) {
   const downloadEl = $("raw-viewer-download");
   if (!modal || !bodyEl) return;
 
-  const doc = state.rag.documents.find((d) => (d.id || d.doc_id) === docId) || {};
+  let doc = state.rag.documents.find((d) => (d.id || d.doc_id) === docId);
+  if (!doc) {
+    const scr = state.screening.items.find((s) => s.doc_id === docId);
+    if (scr) {
+      doc = {
+        id: scr.doc_id,
+        doc_id: scr.doc_id,
+        title: scr.title,
+        filename: scr.filename,
+        has_raw_file: scr.has_raw_file,
+        created_at: scr.uploaded_at,
+      };
+    } else {
+      doc = {};
+    }
+  }
   const rawUrl = `/api/documents/${encodeURIComponent(docId)}/raw`;
   const downloadUrl = `${rawUrl}?download=1`;
   const filename = doc.filename || doc.title || docId;
@@ -2630,7 +3682,7 @@ async function handleUploadSubmit(event) {
   const tagMode = ($("upload-tag-mode") && $("upload-tag-mode").value) || "auto_if_blank";
   const chunkSize = Number($("upload-chunk-size").value) || 450;
   const chunkOverlap = Number($("upload-chunk-overlap").value) || 80;
-  const chunkStrategy = ($("upload-chunk-strategy") && $("upload-chunk-strategy").value) || "sentence";
+  const chunkStrategy = ($("upload-chunk-strategy") && $("upload-chunk-strategy").value) || "auto";
 
   const formData = new FormData();
 
@@ -3182,18 +4234,88 @@ async function clearPendingThreads() {
   }
 }
 
+function buildLedgerQueryParams() {
+  const f = state.ledger.filters;
+  const params = new URLSearchParams();
+  if (f.control_code) params.set("control_code", f.control_code);
+  if (f.posture) params.set("posture", f.posture);
+  if (f.action_required) params.set("action_required", f.action_required);
+  if (f.approved) params.set("approved", f.approved);
+  if (f.search && f.search.trim()) params.set("search", f.search.trim());
+  return params;
+}
+
+function updateLedgerExportLink() {
+  const link = $("btn-export-decisions-csv");
+  if (!link) return;
+  const qs = buildLedgerQueryParams().toString();
+  link.href = qs ? `/api/audit/decisions/export.csv?${qs}` : "/api/audit/decisions/export.csv";
+}
+
+function syncLedgerFiltersFromInputs() {
+  state.ledger.filters.control_code = ($("ledger-filter-control") && $("ledger-filter-control").value) || "";
+  state.ledger.filters.posture = ($("ledger-filter-posture") && $("ledger-filter-posture").value) || "";
+  state.ledger.filters.action_required = ($("ledger-filter-action") && $("ledger-filter-action").value) || "";
+  state.ledger.filters.approved = ($("ledger-filter-approved") && $("ledger-filter-approved").value) || "";
+  state.ledger.filters.search = ($("ledger-filter-search") && $("ledger-filter-search").value) || "";
+  updateLedgerExportLink();
+}
+
+function resetLedgerFilters() {
+  state.ledger.filters = {
+    control_code: "",
+    posture: "",
+    action_required: "",
+    approved: "",
+    search: "",
+  };
+  if ($("ledger-filter-control")) $("ledger-filter-control").value = "";
+  if ($("ledger-filter-posture")) $("ledger-filter-posture").value = "";
+  if ($("ledger-filter-action")) $("ledger-filter-action").value = "";
+  if ($("ledger-filter-approved")) $("ledger-filter-approved").value = "";
+  if ($("ledger-filter-search")) $("ledger-filter-search").value = "";
+  updateLedgerExportLink();
+  loadAuditDecisions();
+}
+
 async function loadAuditDecisions() {
   const tbody = $("audit-decisions-tbody");
   const countPill = $("ledger-count-pill");
+  updateLedgerExportLink();
   if (!tbody) return;
+  const qs = buildLedgerQueryParams().toString();
+  const url = qs ? `/api/audit/decisions?${qs}` : "/api/audit/decisions";
   try {
-    const data = await apiFetch("/api/audit/decisions");
+    const data = await apiFetch(url);
     const items = Array.isArray(data) ? data : data.items || [];
     if (countPill) {
       countPill.textContent = `${items.length} decision${items.length === 1 ? "" : "s"}`;
     }
+
+    let addedControl = false;
+    for (const d of items) {
+      if (d && d.control_code && !state.ledger.knownControls.has(d.control_code)) {
+        state.ledger.knownControls.add(d.control_code);
+        addedControl = true;
+      }
+    }
+    if (addedControl) {
+      const ctrlSel = $("ledger-filter-control");
+      if (ctrlSel) {
+        const prev = ctrlSel.value;
+        const sorted = [...state.ledger.knownControls].sort((a, b) => a.localeCompare(b));
+        ctrlSel.innerHTML =
+          '<option value="">Control: All</option>' +
+          sorted.map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join("");
+        if (sorted.includes(prev)) ctrlSel.value = prev;
+      }
+    }
+
     if (!items.length) {
-      tbody.innerHTML = '<tr><td colspan="8" class="table-empty">No human-approved audit decisions recorded yet.</td></tr>';
+      const hasFilter = Boolean(qs);
+      tbody.innerHTML = hasFilter
+        ? '<tr><td colspan="8" class="table-empty">No audit decisions match the active filters.</td></tr>'
+        : '<tr><td colspan="8" class="table-empty">No human-approved audit decisions recorded yet.</td></tr>';
       return;
     }
     tbody.innerHTML = items
@@ -3687,10 +4809,164 @@ function applyMcpPreset(presetKey) {
    ========================================================================== */
 
 function bindEvents() {
+  // Workspace view mode switcher (Auditor vs Engineering)
+  document.querySelectorAll(".view-mode-btn[data-view-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setViewMode(btn.dataset.viewMode);
+      showToast(
+        state.viewMode === "auditor"
+          ? "Switched to Auditor Mode (clean compliance cockpit)."
+          : "Switched to Engineering Mode (full DAG, RAG, Eval & MCP tools).",
+        "info"
+      );
+    });
+  });
+
   // Sidebar navigation
   document.querySelectorAll(".nav-item[data-tab]").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
+
+  // Tab 0: Evidence Screening & Organization Context (ISO Clause 4-5)
+  const btnScreenPending = $("btn-screen-pending");
+  if (btnScreenPending) {
+    btnScreenPending.addEventListener("click", () =>
+      runScreeningBatch({ force: false, triggerBtn: btnScreenPending })
+    );
+  }
+  const btnRescreenAll = $("btn-rescreen-all");
+  if (btnRescreenAll) {
+    btnRescreenAll.addEventListener("click", () =>
+      runScreeningBatch({ force: true, triggerBtn: btnRescreenAll })
+    );
+  }
+
+  const kpiGrid = $("screening-kpi-grid");
+  if (kpiGrid) {
+    kpiGrid.addEventListener("click", (e) => {
+      const card = e.target.closest(".scr-kpi-card");
+      if (!card) return;
+      if (card.dataset.kpiFilterReset === "true") {
+        if ($("scr-filter-light")) $("scr-filter-light").value = "";
+        if ($("scr-filter-auditor")) $("scr-filter-auditor").value = "";
+        applyScreeningFiltersFromInputs();
+        return;
+      }
+      if (card.dataset.kpiFilterLight) {
+        const target = card.dataset.kpiFilterLight;
+        const next = state.screening.filters.traffic_light === target ? "" : target;
+        if ($("scr-filter-light")) $("scr-filter-light").value = next;
+        if ($("scr-filter-auditor")) $("scr-filter-auditor").value = "";
+        applyScreeningFiltersFromInputs();
+        return;
+      }
+      if (card.dataset.kpiFilterAuditor) {
+        const target = card.dataset.kpiFilterAuditor;
+        const next = state.screening.filters.auditor_status === target ? "" : target;
+        if ($("scr-filter-auditor")) $("scr-filter-auditor").value = next;
+        if ($("scr-filter-light")) $("scr-filter-light").value = "";
+        applyScreeningFiltersFromInputs();
+      }
+    });
+  }
+
+  const orgSelect = $("org-profile-select");
+  if (orgSelect) {
+    orgSelect.addEventListener("change", (e) => {
+      const val = e.target.value;
+      if (val === "__new__") {
+        fillOrgProfileForm(null);
+        const nameInput = $("org-profile-name");
+        if (nameInput) nameInput.focus();
+      } else {
+        const found = state.screening.orgProfiles.find((p) => p.org_name === val);
+        state.screening.selectedOrgName = val;
+        fillOrgProfileForm(found || null);
+      }
+    });
+  }
+
+  const orgForm = $("org-profile-form");
+  if (orgForm) {
+    orgForm.addEventListener("submit", handleOrgProfileSubmit);
+  }
+
+  ["scr-filter-light", "scr-filter-org", "scr-filter-control", "scr-filter-auditor"].forEach((id) => {
+    const el = $(id);
+    if (el) {
+      el.addEventListener("change", () => applyScreeningFiltersFromInputs());
+    }
+  });
+
+  const scrSearch = $("scr-filter-search");
+  if (scrSearch) {
+    scrSearch.addEventListener("input", () => {
+      applyScreeningFiltersFromInputs({ immediate: false });
+      if (state.screening.searchDebounce !== null) {
+        window.clearTimeout(state.screening.searchDebounce);
+      }
+      state.screening.searchDebounce = window.setTimeout(() => {
+        state.screening.searchDebounce = null;
+        loadScreening({ silent: false });
+      }, 250);
+    });
+  }
+
+  const btnScrReset = $("btn-scr-reset-filters");
+  if (btnScrReset) {
+    btnScrReset.addEventListener("click", resetScreeningFilters);
+  }
+
+  const screeningListEl = $("screening-list");
+  if (screeningListEl) {
+    screeningListEl.addEventListener("click", (e) => {
+      const viewBtn = e.target.closest("[data-scr-view-raw]");
+      if (viewBtn) {
+        openRawDocumentViewer(viewBtn.dataset.scrViewRaw);
+        return;
+      }
+      const deepBtn = e.target.closest("[data-scr-deep-verify]");
+      if (deepBtn) {
+        deepVerifyFromScreening(deepBtn.dataset.scrDeepVerify);
+        return;
+      }
+      const rescreenBtn = e.target.closest("[data-scr-rescreen]");
+      if (rescreenBtn) {
+        runScreeningBatch({ docId: rescreenBtn.dataset.scrRescreen, force: true, triggerBtn: rescreenBtn });
+        return;
+      }
+      const toggleBtn = e.target.closest("[data-scr-toggle-signoff]");
+      if (toggleBtn) {
+        const docId = toggleBtn.dataset.scrToggleSignoff;
+        if (!docId) return;
+        if (state.screening.openDrawers.has(docId)) {
+          state.screening.openDrawers.delete(docId);
+        } else {
+          state.screening.openDrawers.add(docId);
+        }
+        renderScreeningList();
+        return;
+      }
+      const decBtn = e.target.closest("[data-scr-decision]");
+      if (decBtn) {
+        const docId = decBtn.dataset.docId;
+        const approved = decBtn.dataset.scrDecision === "approve";
+        const formEl = decBtn.closest(".scr-signoff-form");
+        submitScreeningDecision(docId, approved, formEl, decBtn);
+      }
+    });
+
+    screeningListEl.addEventListener("change", (e) => {
+      const postureSel = e.target.closest('select[data-scr-field="posture"]');
+      if (!postureSel) return;
+      const formEl = postureSel.closest(".scr-signoff-form");
+      if (!formEl) return;
+      const actionSel = formEl.querySelector('select[data-scr-field="action"]');
+      if (actionSel && postureSel.value) {
+        actionSel.value = defaultActionForPosture(postureSel.value);
+      }
+    });
+  }
 
   // RBAC role switcher
   document.querySelectorAll(".role-btn[data-role]").forEach((btn) => {
@@ -3889,10 +5165,44 @@ function bindEvents() {
     renderEvalCasesTable();
   });
 
-  // Tab 4: Traces & MCP Lab
+  // Tab 4: Traces & MCP Lab + Filterable Audit Decisions Ledger
   $("btn-refresh-traces").addEventListener("click", loadTraces);
   const btnDec = $("btn-refresh-decisions");
   if (btnDec) btnDec.addEventListener("click", loadAuditDecisions);
+
+  [
+    "ledger-filter-control",
+    "ledger-filter-posture",
+    "ledger-filter-action",
+    "ledger-filter-approved",
+  ].forEach((id) => {
+    const el = $(id);
+    if (el) {
+      el.addEventListener("change", () => {
+        syncLedgerFiltersFromInputs();
+        loadAuditDecisions();
+      });
+    }
+  });
+
+  const ledgerSearch = $("ledger-filter-search");
+  if (ledgerSearch) {
+    ledgerSearch.addEventListener("input", () => {
+      syncLedgerFiltersFromInputs();
+      if (state.ledger.searchDebounce !== null) {
+        window.clearTimeout(state.ledger.searchDebounce);
+      }
+      state.ledger.searchDebounce = window.setTimeout(() => {
+        state.ledger.searchDebounce = null;
+        loadAuditDecisions();
+      }, 250);
+    });
+  }
+
+  const btnLedgerReset = $("btn-ledger-reset-filters");
+  if (btnLedgerReset) {
+    btnLedgerReset.addEventListener("click", resetLedgerFilters);
+  }
   $("traces-list").addEventListener("click", (e) => {
     const btn = e.target.closest(".trace-item[data-trace-id]");
     if (!btn) return;
@@ -3918,6 +5228,18 @@ function bindEvents() {
 
 function init() {
   bindEvents();
+
+  let savedMode = "auditor";
+  try {
+    const stored = window.localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+    if (stored === "auditor" || stored === "engineering") {
+      savedMode = stored;
+    }
+  } catch {
+    savedMode = "auditor";
+  }
+
+  setViewMode(savedMode, { persist: false, skipTabGuard: true });
   setRole("auditor");
   updateHeaderThreadPill();
   renderMcpToolArgsForm("search_evidence");
@@ -3926,6 +5248,7 @@ function init() {
   loadControlCatalog();
   refreshThreads({ autoOpenPaused: true });
   loadDocumentFacets();
+  switchTab("screening");
 }
 
 document.addEventListener("DOMContentLoaded", init);

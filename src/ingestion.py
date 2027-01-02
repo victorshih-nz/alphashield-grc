@@ -455,12 +455,14 @@ class IngestionService:
         *,
         vision_fn: VisionFn | None = None,
         start_worker: bool = True,
+        on_document_indexed: Callable[[dict[str, Any]], Any] | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
         self.rag = rag
         self.gpu_manager = gpu_manager
         self._vision_fn = vision_fn
+        self.on_document_indexed = on_document_indexed
 
         self._cond = threading.Condition()
         self._queue: deque[_VisionJob] = deque()
@@ -481,6 +483,19 @@ class IngestionService:
     def queue_depth(self) -> int:
         with self._cond:
             return len(self._queue)
+
+    def _notify_document_indexed(self, doc: dict[str, Any]) -> None:
+        callback = self.on_document_indexed
+        if callback is None:
+            return
+        try:
+            callback(doc)
+        except Exception as exc:
+            logger.warning(
+                "on_document_indexed hook failed for %s: %s",
+                doc.get("id", "unknown"),
+                exc,
+            )
 
     def _resolve_organization(self, doc_id: str, title: str, organization: str) -> str:
         resolved = organization.strip()
@@ -614,6 +629,7 @@ class IngestionService:
                     chunk_overlap=chunk_overlap,
                     chunk_strategy=chunk_strategy,
                 )
+                self._notify_document_indexed(doc)
                 return {
                     **doc,
                     "duplicate": False,
@@ -671,6 +687,7 @@ class IngestionService:
             chunk_overlap=chunk_overlap,
             chunk_strategy=chunk_strategy,
         )
+        self._notify_document_indexed(doc)
         return {
             **doc,
             "duplicate": False,
@@ -925,7 +942,7 @@ class IngestionService:
                 manual_tags=job.manual_tags,
                 tag_mode=job.tag_mode,
             )
-            self.rag.ingest_sections(
+            doc = self.rag.ingest_sections(
                 doc_id=job.doc_id,
                 title=job.title,
                 filename=job.filename,
@@ -944,6 +961,7 @@ class IngestionService:
                 chunk_overlap=job.chunk_overlap,
                 chunk_strategy=job.chunk_strategy,
             )
+            self._notify_document_indexed(doc)
         except Exception as exc:
             logger.warning("Vision ingestion failed for %s (%s): %s", job.doc_id, job.filename, exc)
             self.db.update_document_ingestion(

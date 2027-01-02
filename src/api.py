@@ -40,6 +40,7 @@ from src.llm import LLMClient
 from src.mcp_server import MCPServer
 from src.observability import TraceRecorder
 from src.rag import RAGEngine
+from src.screening import EvidenceScreeningService, LlmScreenFn, is_standard_document
 from src.seed_data import seed_database
 
 WEB_ROOT = Path(__file__).resolve().parent.parent / "web"
@@ -174,6 +175,30 @@ class DocumentMetadataUpdateRequest(BaseModel):
     tag_source: str | None = Field(default=None, max_length=32)
 
 
+class OrgProfileUpdateRequest(BaseModel):
+    vision: str = ""
+    isms_scope: str = ""
+    industry: str = ""
+    jurisdiction: str = ""
+    risk_appetite: str = ""
+    key_assets: str = ""
+    rescreen: bool = True
+
+
+class ScreeningRunRequest(BaseModel):
+    doc_id: str | None = Field(default=None, max_length=128)
+    force: bool = False
+
+
+class ScreeningDecisionRequest(BaseModel):
+    approved: bool
+    reviewer: str = Field(default="Lead Auditor", min_length=1, max_length=128)
+    note: str = Field(default="", max_length=2000)
+    role: str = Field(default="auditor", max_length=32)
+    final_posture_override: str | None = Field(default=None, max_length=64)
+    action_required: str | None = Field(default=None, max_length=64)
+
+
 # ---------------------------------------------------------------------------
 # App factory
 # ---------------------------------------------------------------------------
@@ -221,12 +246,73 @@ def _parse_bounded_int(raw: Any, *, default: int, low: int, high: int, name: str
     return max(low, min(high, val))
 
 
+def _filter_audit_decisions(
+    items: list[dict[str, Any]],
+    *,
+    control_code: str | None = None,
+    posture: str | None = None,
+    action_required: str | None = None,
+    approved: str | None = None,
+    search: str | None = None,
+) -> list[dict[str, Any]]:
+    """Apply case-insensitive multi-facet filtering to audit decision ledger records."""
+    ctrl_f = (control_code or "").strip().lower()
+    posture_f = (posture or "").strip().lower()
+    action_f = (action_required or "").strip().lower()
+    approved_f = (approved or "").strip().lower()
+    search_f = (search or "").strip().lower()
+
+    approved_bool: bool | None = None
+    if approved_f in {"yes", "true", "1"}:
+        approved_bool = True
+    elif approved_f in {"no", "false", "0"}:
+        approved_bool = False
+
+    filtered: list[dict[str, Any]] = []
+    for item in items:
+        if ctrl_f and ctrl_f != "all":
+            if str(item.get("control_code") or "").strip().lower() != ctrl_f:
+                continue
+        if posture_f and posture_f != "all":
+            if str(item.get("posture") or "").strip().lower() != posture_f:
+                continue
+        if action_f and action_f != "all":
+            if str(item.get("action_required") or "").strip().lower() != action_f:
+                continue
+        if approved_bool is not None and bool(item.get("approved")) is not approved_bool:
+            continue
+        if search_f:
+            cites_text = " ".join(
+                f"{c.get('chunk_id', '')} {c.get('doc_id', '')} {c.get('doc_title', '')} "
+                f"{c.get('locator', '')} {c.get('quote', '')}"
+                for c in (item.get("citations") or [])
+            )
+            haystack = " ".join(
+                [
+                    str(item.get("id") or ""),
+                    str(item.get("thread_id") or ""),
+                    str(item.get("control_code") or ""),
+                    str(item.get("ai_proposed_posture") or ""),
+                    str(item.get("posture") or ""),
+                    str(item.get("action_required") or ""),
+                    str(item.get("reviewer") or ""),
+                    str(item.get("note") or ""),
+                    cites_text,
+                ]
+            ).lower()
+            if search_f not in haystack:
+                continue
+        filtered.append(item)
+    return filtered
+
+
 def create_app(
     settings: Settings | None = None,
     *,
     auto_seed: bool = True,
     web_root: Path | None = None,
     vision_fn: VisionFn | None = None,
+    screen_fn: LlmScreenFn | None = None,
 ) -> FastAPI:
     cfg = settings or Settings()
     db = create_database(cfg)
@@ -258,6 +344,12 @@ def create_app(
     ingestion = IngestionService(cfg, db, rag, gpu_manager, vision_fn=vision_fn)
     ctx_mgr = ContextManager()
     mcp = MCPServer(db, rag)
+    screening = EvidenceScreeningService(
+        cfg, db, rag, gpu_manager, mcp, llm_screen_fn=screen_fn
+    )
+    ingestion.on_document_indexed = lambda doc: screening.on_document_changed(
+        doc, action="upsert"
+    )
     tracer = TraceRecorder(db, cfg)
     runtime = AuditAgentRuntime(
         settings=cfg,
@@ -277,6 +369,7 @@ def create_app(
         try:
             yield
         finally:
+            screening.shutdown(timeout=3.0)
             ingestion.shutdown(timeout=3.0)
 
     app = FastAPI(
@@ -298,6 +391,7 @@ def create_app(
     app.state.rag = rag
     app.state.gpu_manager = gpu_manager
     app.state.ingestion = ingestion
+    app.state.screening = screening
     app.state.llm = llm
     app.state.mcp = mcp
     app.state.tracer = tracer
@@ -341,6 +435,8 @@ def create_app(
             "embedding_model": rag.active_embedding_model,
             "embedding_dim": rag.embedding_dim,
             "chunk_strategy": rag.default_chunk_strategy,
+            "chunk_strategy_effective": rag.resolve_chunk_strategy(cfg.chunk_strategy),
+            "standards_version": db.get_standards_version(),
             "sqlite_path": cfg.sqlite_path if cfg.db_backend == "sqlite" else "",
             "db_backend": getattr(db, "backend_name", cfg.db_backend),
             "vector_engine": getattr(db, "vector_engine", "numpy-json"),
@@ -353,6 +449,7 @@ def create_app(
             "traces_count": counts["traces"],
             "controls_count": counts["controls"],
             "gpu": gpu_manager.status(),
+            "screening_worker": screening.worker_status(),
         }
 
     @app.get("/api/controls")
@@ -517,13 +614,48 @@ def create_app(
         return {"thread_id": thread_id, "dismissed": ok}
 
     @app.get("/api/audit/decisions")
-    def list_audit_decisions(limit: int = 50) -> dict[str, Any]:
-        items = db.list_audit_decisions(limit=max(1, min(200, limit)))
-        return {"items": items, "total": len(items)}
+    def list_audit_decisions(
+        limit: int = 50,
+        control_code: str | None = None,
+        posture: str | None = None,
+        action_required: str | None = None,
+        approved: str | None = None,
+        search: str | None = None,
+    ) -> dict[str, Any]:
+        bounded_limit = max(1, min(200, limit))
+        has_filters = any((control_code, posture, action_required, approved, search))
+        fetch_limit = max(bounded_limit, 1000) if has_filters else bounded_limit
+        items = db.list_audit_decisions(limit=fetch_limit)
+        filtered = _filter_audit_decisions(
+            items,
+            control_code=control_code,
+            posture=posture,
+            action_required=action_required,
+            approved=approved,
+            search=search,
+        )[:bounded_limit]
+        return {"items": filtered, "total": len(filtered)}
 
     @app.get("/api/audit/decisions/export.csv")
-    def export_audit_decisions_csv(limit: int = 500) -> Response:
-        items = db.list_audit_decisions(limit=max(1, min(1000, limit)))
+    def export_audit_decisions_csv(
+        limit: int = 500,
+        control_code: str | None = None,
+        posture: str | None = None,
+        action_required: str | None = None,
+        approved: str | None = None,
+        search: str | None = None,
+    ) -> Response:
+        bounded_limit = max(1, min(1000, limit))
+        has_filters = any((control_code, posture, action_required, approved, search))
+        fetch_limit = max(bounded_limit, 1000) if has_filters else bounded_limit
+        items = _filter_audit_decisions(
+            db.list_audit_decisions(limit=fetch_limit),
+            control_code=control_code,
+            posture=posture,
+            action_required=action_required,
+            approved=approved,
+            search=search,
+        )[:bounded_limit]
         buf = io.StringIO()
         writer = csv.writer(buf)
         writer.writerow(
@@ -575,7 +707,7 @@ def create_app(
             },
         )
 
-    # --- Documents & RAG / Rerank Lab ----------------------------------------
+    # --- Raw File Helpers, Org Context Profiles & Preliminary Screening ------
 
     def _has_raw_file(doc: dict[str, Any]) -> bool:
         storage_raw = str(doc.get("storage_path") or "").strip()
@@ -590,6 +722,215 @@ def create_app(
 
     def _enrich_doc(doc: dict[str, Any]) -> dict[str, Any]:
         return {**doc, "has_raw_file": _has_raw_file(doc)}
+
+    def _enrich_screening_item(item: dict[str, Any]) -> dict[str, Any]:
+        return {**item, "has_raw_file": _has_raw_file(item)}
+
+    @app.get("/api/org-profiles")
+    def list_org_profiles() -> dict[str, Any]:
+        items = db.list_org_profiles()
+        return {"items": items, "total": len(items)}
+
+    @app.put("/api/org-profiles/{org_name}")
+    def upsert_org_profile(org_name: str, payload: OrgProfileUpdateRequest) -> dict[str, Any]:
+        clean_org = org_name.strip()
+        if not clean_org:
+            raise HTTPException(status_code=422, detail="org_name must not be empty.")
+        prof = db.upsert_org_profile(
+            {
+                "org_name": clean_org,
+                "vision": payload.vision,
+                "isms_scope": payload.isms_scope,
+                "industry": payload.industry,
+                "jurisdiction": payload.jurisdiction,
+                "risk_appetite": payload.risk_appetite,
+                "key_assets": payload.key_assets,
+            }
+        )
+        queued = 0
+        if payload.rescreen:
+            target_org = clean_org.lower()
+            doc_ids = [
+                str(d["id"])
+                for d in db.list_documents()
+                if not is_standard_document(d)
+                and str(d.get("ingest_status") or "indexed") == "indexed"
+                and str(d.get("organization") or "").strip().lower() == target_org
+            ]
+            if doc_ids:
+                queued = screening.enqueue_docs(doc_ids)
+        return {
+            "profile": prof,
+            "rescreen_triggered": bool(queued),
+            "queued_docs": queued,
+        }
+
+    @app.get("/api/screening")
+    def list_screening(
+        traffic_light: str | None = None,
+        organization: str | None = None,
+        control_tag: str | None = None,
+        auditor_status: str | None = None,
+        search: str | None = None,
+    ) -> dict[str, Any]:
+        data = screening.list_filtered(
+            traffic_light=traffic_light,
+            organization=organization,
+            control_tag=control_tag,
+            auditor_status=auditor_status,
+            search=search,
+        )
+        items = [_enrich_screening_item(item) for item in data["items"]]
+        return {
+            "items": items,
+            "total": len(items),
+            "standards_version": data["standards_version"],
+            "summary": data["summary"],
+            "worker": data["worker"],
+        }
+
+    @app.get("/api/screening/export.csv")
+    def export_screening_csv(
+        traffic_light: str | None = None,
+        organization: str | None = None,
+        control_tag: str | None = None,
+        auditor_status: str | None = None,
+        search: str | None = None,
+    ) -> Response:
+        data = screening.list_filtered(
+            traffic_light=traffic_light,
+            organization=organization,
+            control_tag=control_tag,
+            auditor_status=auditor_status,
+            search=search,
+        )
+        buf = io.StringIO()
+        writer = csv.writer(buf)
+        writer.writerow(
+            [
+                "doc_id",
+                "title",
+                "filename",
+                "organization",
+                "traffic_light",
+                "screening_status",
+                "mapped_controls",
+                "extraction_method",
+                "summary_reason",
+                "objective_findings",
+                "remediation_advice",
+                "suggested_action",
+                "referenced_standards",
+                "auditor_status",
+                "auditor_posture",
+                "auditor_action",
+                "auditor_reviewer",
+                "auditor_note",
+                "decision_id",
+                "uploaded_at",
+                "screened_at",
+            ]
+        )
+        for item in data["items"]:
+            org_val = item.get("organization") or item.get("doc_organization") or ""
+            controls_str = "; ".join(
+                str(c) for c in (item.get("mapped_controls") or item.get("control_tags") or [])
+            )
+            findings_str = " | ".join(
+                str(f) for f in (item.get("objective_findings") or [])
+            )
+            standards_str = "; ".join(
+                str(s) for s in (item.get("referenced_standards") or [])
+            )
+            writer.writerow(
+                [
+                    item.get("doc_id", ""),
+                    item.get("title", ""),
+                    item.get("filename", ""),
+                    org_val,
+                    item.get("traffic_light", ""),
+                    item.get("screening_status", ""),
+                    controls_str,
+                    item.get("extraction_method", ""),
+                    item.get("summary_reason", ""),
+                    findings_str,
+                    item.get("remediation_advice", ""),
+                    item.get("suggested_action", ""),
+                    standards_str,
+                    item.get("auditor_status", ""),
+                    item.get("auditor_posture", ""),
+                    item.get("auditor_action", ""),
+                    item.get("auditor_reviewer", ""),
+                    item.get("auditor_note", ""),
+                    item.get("decision_id", ""),
+                    item.get("uploaded_at", ""),
+                    item.get("screened_at", ""),
+                ]
+            )
+        return Response(
+            content=buf.getvalue().encode("utf-8-sig"),
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": (
+                    'attachment; filename="alphashield_evidence_screening.csv"'
+                )
+            },
+        )
+
+    @app.post("/api/screening/auto-sync")
+    def screening_auto_sync() -> dict[str, Any]:
+        return screening.trigger_auto_sync()
+
+    @app.post("/api/screening/run")
+    def screening_run(payload: ScreeningRunRequest | None = None) -> dict[str, Any]:
+        doc_id = payload.doc_id if payload else None
+        force = bool(payload.force) if payload else False
+        try:
+            return screening.trigger_screen_all(doc_id=doc_id, force=force)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/screening/{doc_id}/decision")
+    async def screening_decision(
+        doc_id: str, payload: ScreeningDecisionRequest
+    ) -> dict[str, Any]:
+        if not payload.approved and payload.role.strip().lower() not in {"auditor", "admin"}:
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"RBAC PERMISSION_DENIED: role '{payload.role}' cannot record an "
+                    "audit decision. Switch to 'auditor' role."
+                ),
+            )
+        try:
+            res = await asyncio.to_thread(
+                screening.record_auditor_decision,
+                doc_id,
+                approved=payload.approved,
+                reviewer=payload.reviewer,
+                note=payload.note,
+                role=payload.role,
+                final_posture_override=payload.final_posture_override,
+                action_required=payload.action_required,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if res.get("status") == "permission_denied":
+            raise HTTPException(
+                status_code=403,
+                detail=(
+                    f"RBAC PERMISSION_DENIED: role '{payload.role}' cannot invoke high-risk "
+                    "MCP tool 'record_audit_decision'. Switch to 'auditor' role."
+                ),
+            )
+        return {
+            "screening": _enrich_screening_item(res["screening"]),
+            "decision": res.get("decision"),
+        }
+
+    # --- Documents & RAG / Rerank Lab ----------------------------------------
 
     @app.get("/api/documents")
     def list_documents() -> dict[str, Any]:
@@ -620,6 +961,8 @@ def create_app(
         )
         if updated is None:
             raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
+        if is_standard_document(updated):
+            screening.on_document_changed(updated, action="upsert")
         return {"document": _enrich_doc(updated)}
 
     @app.post("/api/documents/{doc_id}/retry-vision")
@@ -716,6 +1059,8 @@ def create_app(
         deleted = db.delete_document(doc_id)
         if deleted is None:
             raise HTTPException(status_code=404, detail=f"Document '{doc_id}' not found")
+        if is_standard_document(deleted):
+            screening.on_document_changed(deleted, action="delete")
 
         file_removed = False
         storage_raw = str(deleted.get("storage_path") or "").strip()

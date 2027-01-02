@@ -110,6 +110,14 @@ def migrate_sqlite_to_postgres(sqlite_path: str, pg_url: str) -> dict[str, int]:
                 created_at=ev.get("created_at"),
             )
             copied["eval_runs"] += 1
+
+        for prof in src.list_org_profiles():
+            dst.upsert_org_profile(prof)
+
+        for scr in src.list_evidence_screenings():
+            dst.upsert_evidence_screening(scr)
+
+        dst.set_system_state("standards_version", str(src.get_standards_version()))
     finally:
         src.close()
         dst.close()

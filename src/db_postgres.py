@@ -175,6 +175,49 @@ PG_SCHEMA_STATEMENTS: tuple[str, ...] = (
         results_json TEXT NOT NULL
     );
     """,
+    """
+    CREATE TABLE IF NOT EXISTS organization_profiles (
+        org_name TEXT PRIMARY KEY,
+        vision TEXT NOT NULL DEFAULT '',
+        isms_scope TEXT NOT NULL DEFAULT '',
+        industry TEXT NOT NULL DEFAULT '',
+        jurisdiction TEXT NOT NULL DEFAULT '',
+        risk_appetite TEXT NOT NULL DEFAULT '',
+        key_assets TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS evidence_screenings (
+        doc_id TEXT PRIMARY KEY REFERENCES documents(id) ON DELETE CASCADE,
+        organization TEXT NOT NULL DEFAULT '',
+        traffic_light TEXT NOT NULL DEFAULT 'pending',
+        screening_status TEXT NOT NULL DEFAULT 'pending',
+        standards_version INTEGER NOT NULL DEFAULT 1,
+        summary_reason TEXT NOT NULL DEFAULT '',
+        objective_findings_json TEXT NOT NULL DEFAULT '[]',
+        remediation_advice TEXT NOT NULL DEFAULT '',
+        suggested_action TEXT NOT NULL DEFAULT 'further_review',
+        mapped_controls_json TEXT NOT NULL DEFAULT '[]',
+        referenced_standards_json TEXT NOT NULL DEFAULT '[]',
+        model_used TEXT NOT NULL DEFAULT '',
+        screened_at TEXT NOT NULL DEFAULT '',
+        auditor_status TEXT NOT NULL DEFAULT 'pending',
+        auditor_posture TEXT NOT NULL DEFAULT '',
+        auditor_action TEXT NOT NULL DEFAULT '',
+        auditor_note TEXT NOT NULL DEFAULT '',
+        auditor_reviewer TEXT NOT NULL DEFAULT '',
+        decision_id TEXT NOT NULL DEFAULT '',
+        reviewed_at TEXT NOT NULL DEFAULT ''
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS system_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+    """,
 )
 
 
@@ -1036,6 +1079,291 @@ class PostgresDatabase:
     def get_latest_eval_run(self) -> dict[str, Any] | None:
         runs = self.list_eval_runs(limit=1)
         return runs[0] if runs else None
+
+    # --- Organization Profiles, Evidence Screenings & System State (v2.0) ---
+
+    def get_system_state(self, key: str, default: str = "") -> str:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT value FROM system_state WHERE key = %s", (key,)
+            ).fetchone()
+            return str(row["value"]) if row else default
+
+    def set_system_state(self, key: str, value: str) -> None:
+        with self._pool.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO system_state (key, value, updated_at)
+                VALUES (%s, %s, %s)
+                ON CONFLICT(key) DO UPDATE SET
+                    value=EXCLUDED.value,
+                    updated_at=EXCLUDED.updated_at
+                """,
+                (key, str(value), utc_now()),
+            )
+            conn.commit()
+
+    def get_standards_version(self) -> int:
+        raw = self.get_system_state("standards_version", "1")
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            return 1
+
+    def bump_standards_version(self) -> int:
+        nxt = self.get_standards_version() + 1
+        self.set_system_state("standards_version", str(nxt))
+        return nxt
+
+    def upsert_org_profile(self, profile: dict[str, Any]) -> dict[str, Any]:
+        org_name = str(profile.get("org_name") or "").strip()
+        if not org_name:
+            raise ValueError("org_name must not be empty")
+        now = utc_now()
+        with self._pool.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO organization_profiles
+                    (org_name, vision, isms_scope, industry, jurisdiction,
+                     risk_appetite, key_assets, updated_at)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT(org_name) DO UPDATE SET
+                    vision=EXCLUDED.vision,
+                    isms_scope=EXCLUDED.isms_scope,
+                    industry=EXCLUDED.industry,
+                    jurisdiction=EXCLUDED.jurisdiction,
+                    risk_appetite=EXCLUDED.risk_appetite,
+                    key_assets=EXCLUDED.key_assets,
+                    updated_at=EXCLUDED.updated_at
+                """,
+                (
+                    org_name,
+                    str(profile.get("vision") or "").strip(),
+                    str(profile.get("isms_scope") or "").strip(),
+                    str(profile.get("industry") or "").strip(),
+                    str(profile.get("jurisdiction") or "").strip(),
+                    str(profile.get("risk_appetite") or "").strip(),
+                    str(profile.get("key_assets") or "").strip(),
+                    now,
+                ),
+            )
+            conn.commit()
+        return self.get_org_profile(org_name) or {}
+
+    def get_org_profile(self, org_name: str) -> dict[str, Any] | None:
+        if not org_name or not org_name.strip():
+            return None
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM organization_profiles WHERE LOWER(org_name) = LOWER(%s)",
+                (org_name.strip(),),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def list_org_profiles(self) -> list[dict[str, Any]]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM organization_profiles ORDER BY org_name ASC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    @staticmethod
+    def _decode_screening(row: dict[str, Any]) -> dict[str, Any]:
+        item = dict(row)
+        for src_col, dst_col in (
+            ("objective_findings_json", "objective_findings"),
+            ("mapped_controls_json", "mapped_controls"),
+            ("referenced_standards_json", "referenced_standards"),
+            ("doc_control_tags_json", "control_tags"),
+        ):
+            if src_col in item:
+                raw = item.pop(src_col)
+                try:
+                    item[dst_col] = list(json.loads(raw or "[]"))
+                except Exception:
+                    item[dst_col] = []
+        return item
+
+    def upsert_evidence_screening(self, record: dict[str, Any]) -> dict[str, Any]:
+        doc_id = str(record["doc_id"])
+        existing = self.get_evidence_screening(doc_id)
+        with self._pool.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO evidence_screenings
+                    (doc_id, organization, traffic_light, screening_status, standards_version,
+                     summary_reason, objective_findings_json, remediation_advice, suggested_action,
+                     mapped_controls_json, referenced_standards_json, model_used, screened_at,
+                     auditor_status, auditor_posture, auditor_action, auditor_note,
+                     auditor_reviewer, decision_id, reviewed_at)
+                VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                )
+                ON CONFLICT(doc_id) DO UPDATE SET
+                    organization=EXCLUDED.organization,
+                    traffic_light=EXCLUDED.traffic_light,
+                    screening_status=EXCLUDED.screening_status,
+                    standards_version=EXCLUDED.standards_version,
+                    summary_reason=EXCLUDED.summary_reason,
+                    objective_findings_json=EXCLUDED.objective_findings_json,
+                    remediation_advice=EXCLUDED.remediation_advice,
+                    suggested_action=EXCLUDED.suggested_action,
+                    mapped_controls_json=EXCLUDED.mapped_controls_json,
+                    referenced_standards_json=EXCLUDED.referenced_standards_json,
+                    model_used=EXCLUDED.model_used,
+                    screened_at=EXCLUDED.screened_at,
+                    auditor_status=EXCLUDED.auditor_status,
+                    auditor_posture=EXCLUDED.auditor_posture,
+                    auditor_action=EXCLUDED.auditor_action,
+                    auditor_note=EXCLUDED.auditor_note,
+                    auditor_reviewer=EXCLUDED.auditor_reviewer,
+                    decision_id=EXCLUDED.decision_id,
+                    reviewed_at=EXCLUDED.reviewed_at
+                """,
+                (
+                    doc_id,
+                    str(record.get("organization") or ""),
+                    str(record.get("traffic_light") or "pending"),
+                    str(record.get("screening_status") or "pending"),
+                    int(record.get("standards_version") or self.get_standards_version()),
+                    str(record.get("summary_reason") or ""),
+                    json.dumps(list(record.get("objective_findings") or [])),
+                    str(record.get("remediation_advice") or ""),
+                    str(record.get("suggested_action") or "further_review"),
+                    json.dumps(list(record.get("mapped_controls") or [])),
+                    json.dumps(list(record.get("referenced_standards") or [])),
+                    str(record.get("model_used") or ""),
+                    str(record.get("screened_at") or ""),
+                    str(
+                        record.get("auditor_status")
+                        or (existing["auditor_status"] if existing else "pending")
+                    ),
+                    str(
+                        record.get("auditor_posture")
+                        if "auditor_posture" in record
+                        else (existing["auditor_posture"] if existing else "")
+                    ),
+                    str(
+                        record.get("auditor_action")
+                        if "auditor_action" in record
+                        else (existing["auditor_action"] if existing else "")
+                    ),
+                    str(
+                        record.get("auditor_note")
+                        if "auditor_note" in record
+                        else (existing["auditor_note"] if existing else "")
+                    ),
+                    str(
+                        record.get("auditor_reviewer")
+                        if "auditor_reviewer" in record
+                        else (existing["auditor_reviewer"] if existing else "")
+                    ),
+                    str(
+                        record.get("decision_id")
+                        if "decision_id" in record
+                        else (existing["decision_id"] if existing else "")
+                    ),
+                    str(
+                        record.get("reviewed_at")
+                        if "reviewed_at" in record
+                        else (existing["reviewed_at"] if existing else "")
+                    ),
+                ),
+            )
+            conn.commit()
+        return self.get_evidence_screening(doc_id) or {}
+
+    def get_evidence_screening(self, doc_id: str) -> dict[str, Any] | None:
+        with self._pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT s.*, d.title, d.filename, d.doc_type,
+                       d.organization AS doc_organization,
+                       d.control_tags_json AS doc_control_tags_json,
+                       d.tag_source, d.extraction_method, d.ingest_status,
+                       d.source_ext, d.storage_path, d.sha256, d.chunk_count,
+                       d.created_at AS uploaded_at
+                FROM evidence_screenings s
+                JOIN documents d ON d.id = s.doc_id
+                WHERE s.doc_id = %s
+                """,
+                (doc_id,),
+            ).fetchone()
+            return self._decode_screening(row) if row else None
+
+    def list_evidence_screenings(self) -> list[dict[str, Any]]:
+        with self._pool.connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT s.*, d.title, d.filename, d.doc_type,
+                       d.organization AS doc_organization,
+                       d.control_tags_json AS doc_control_tags_json,
+                       d.tag_source, d.extraction_method, d.ingest_status,
+                       d.source_ext, d.storage_path, d.sha256, d.chunk_count,
+                       d.created_at AS uploaded_at
+                FROM evidence_screenings s
+                JOIN documents d ON d.id = s.doc_id
+                ORDER BY
+                    CASE s.traffic_light
+                        WHEN 'red' THEN 1
+                        WHEN 'amber' THEN 2
+                        WHEN 'pending' THEN 3
+                        WHEN 'green' THEN 4
+                        ELSE 5
+                    END,
+                    d.created_at DESC
+                """
+            ).fetchall()
+            return [self._decode_screening(r) for r in rows]
+
+    def mark_all_evidence_stale_for_standards(self, standards_version: int) -> int:
+        with self._pool.connection() as conn:
+            cur = conn.execute(
+                """
+                UPDATE evidence_screenings
+                SET screening_status = 'stale_standard'
+                WHERE standards_version < %s
+                """,
+                (int(standards_version),),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+
+    def update_screening_auditor_decision(
+        self,
+        doc_id: str,
+        *,
+        auditor_status: str,
+        auditor_posture: str,
+        auditor_action: str,
+        auditor_note: str,
+        auditor_reviewer: str,
+        decision_id: str,
+    ) -> dict[str, Any] | None:
+        if self.get_evidence_screening(doc_id) is None:
+            return None
+        with self._pool.connection() as conn:
+            conn.execute(
+                """
+                UPDATE evidence_screenings
+                SET auditor_status = %s, auditor_posture = %s, auditor_action = %s,
+                    auditor_note = %s, auditor_reviewer = %s, decision_id = %s, reviewed_at = %s
+                WHERE doc_id = %s
+                """,
+                (
+                    auditor_status,
+                    auditor_posture,
+                    auditor_action,
+                    auditor_note,
+                    auditor_reviewer,
+                    decision_id,
+                    utc_now(),
+                    doc_id,
+                ),
+            )
+            conn.commit()
+        return self.get_evidence_screening(doc_id)
 
     def counts(self) -> dict[str, int]:
         with self._pool.connection() as conn:

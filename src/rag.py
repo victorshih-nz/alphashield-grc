@@ -26,7 +26,7 @@ from src.db import Database
 
 EMBEDDING_MODEL = "hash-embed-64-v1"
 EMBED_DIM = 64
-VALID_CHUNK_STRATEGIES = frozenset({"fixed", "sentence", "semantic"})
+VALID_CHUNK_STRATEGIES = frozenset({"auto", "fixed", "sentence", "semantic"})
 
 _PROTECTED_ABBREV_RE = re.compile(
     r"\b(?:Ltd|Inc|Pty|Corp|Co|Mr|Mrs|Ms|Dr|Prof|Jr|Sr|vs|etc|No|Art|Sec|Fig|Ref|s|e\.g|i\.e)\.",
@@ -639,6 +639,15 @@ class RAGEngine:
             "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
 
+    def resolve_chunk_strategy(self, strategy: str | None = None) -> str:
+        """Resolve 'auto' to AI NLP semantic chunking when real embeddings are active."""
+        raw = (strategy or self.default_chunk_strategy or "auto").strip().lower()
+        if raw == "auto":
+            return "semantic" if self.embedding_provider == "ollama" else "sentence"
+        if raw not in {"fixed", "sentence", "semantic"}:
+            return "sentence"
+        return raw
+
     def ingest_sections(
         self,
         *,
@@ -663,7 +672,7 @@ class RAGEngine:
     ) -> dict[str, Any]:
         """Chunk, embed, and index pre-extracted `(locator, text)` sections into SQLite + FTS5."""
         safe_name = validate_safe_filename(filename)
-        strat = chunk_strategy or self.default_chunk_strategy
+        strat = self.resolve_chunk_strategy(chunk_strategy)
 
         def _embed_doc_chunks(texts: list[str]) -> list[list[float]]:
             if self.embedding_provider == "ollama" and "nomic" in self.ollama_embed_model.lower():

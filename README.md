@@ -1,6 +1,8 @@
-# AlphaShield GRC — AI Agent Studio (v1.4 · LangGraph · MCP · Vision RAG · PostgreSQL pgvector)
+# AlphaShield GRC — AI Audit Studio (v2.0 · Auditor Cockpit · LangGraph · Vision RAG · PostgreSQL pgvector)
 
-A KISS, single-port, local-first **ISO 27001, NZISM/NZ NCSC, NIST & NZ Tax Compliance AI Agent** built by **Victor Shih** to demonstrate production-grade AI governance and agent engineering end to end:
+A KISS, single-port, local-first **ISO 27001, NZISM/NZ NCSC, NIST & NZ Tax Compliance AI Audit Platform** built by **Victor Shih**, offering both a jargon-free **Auditor Mode** and a full-telemetry **Engineering Mode**:
+
+- **Auditor Mode & Preliminary Red / Amber / Green Evidence Screening (v2.0)**: Dedicated **Evidence Screening** workspace that evaluates all uploaded evidence top-down against **Organization Context & ISMS Scope (ISO Clause 4–5: Vision, Scope, Risk Appetite, Key Assets)**, applicable standards/policies, and deterministic objective facts — surfacing plain-English reasons, concrete observations, and actionable remediation advice. Switching to Screening or Audit Q&A automatically pre-warms `qwen3:8b` and screens pending evidence in the background; uploading/updating any standard automatically bumps `standards_version` and re-screens all evidence. Includes inline **Auditor Sign-Off** (Approve / Override / Reject via Fail-Closed MCP), multi-facet filtering, 1-click **Deep-Verify in Audit Q&A**, and filtered CSV exports for both Screening and the Audit Ledger.
 
 - **Dual-Backend Persistence: SQLite WAL (Zero-Setup) + PostgreSQL 17 `pgvector` (v1.4)**: Defaults to single-file SQLite for 30-second local demos; set `DATABASE_URL` (or `docker compose --profile postgres up -d postgres`) to switch cleanly to **PostgreSQL 17 + `pgvector` HNSW cosine indexing (64d & 768d) + native `tsvector` GIN full-text search + LangGraph `PostgresSaver` + database-level WORM immutability trigger** blocking `UPDATE`/`DELETE` on `audit_decisions`. Includes a one-command SQLite → PostgreSQL migrator (`python -m src.migrate_sqlite_to_pg`).
 - **2-Path Multi-Format Evidence Engine & Local Vision OCR (v1.3)**: Supports 12 evidence formats — **Path A (`Native Fast`, 0 GPU)** parses `.docx`, `.xlsx`, `.pptx` (`MarkItDown`), `.csv` (atomic Markdown tables), `.json`, `.log`, `.md`, `.txt`, and text-selectable `.pdf`; **Path B (`Local VLM`)** routes screenshots (`.png/.jpg/.webp`) and scanned PDF pages (`pypdfium2`, `< 80` chars/page) through a debounced micro-batch worker using local **Ollama `qwen3.5:4b`** (100% 31/31 fact recall, `[ILLEGIBLE]` marking on blurred regions, 0 hallucinations). Includes **Manual / Auto / Merge Control Tagging**, **Original Raw Source Viewer**, **SHA-256 deduplication**, and **single-document rollback**.
@@ -83,7 +85,8 @@ python run.py --port 8080                                                       
 | `src/migrate_sqlite_to_pg.py` | Idempotent one-command CLI migrator from local SQLite DB to PostgreSQL + `pgvector` |
 | `src/gpu_manager.py` | 8 GB VRAM single-slot GPU orchestrator (`keep_alive: 0` explicit eviction, Vision/Chat switching, background pre-warm) |
 | `src/ingestion.py` | 2-path multi-format evidence engine (`MarkItDown` + `pypdfium2` + Ollama Vision micro-batch worker + Manual/Auto control tagging) |
-| `src/rag.py` | Section chunker (NLP/semantic/atomic tables), embeddings (64d hash / 768d Ollama), 4-mode retrieval + Cross-Feature Reranker |
+| `src/screening.py` | Top-down ISO Clause 4–5 Org Context + Objective Fact + Standards Red/Amber/Green screening worker & standards-change trigger |
+| `src/rag.py` | Section chunker (auto AI NLP semantic on 768d / sentence offline, atomic tables), embeddings, 4-mode retrieval + Cross-Feature Reranker |
 | `src/context.py` | Token budgeting, multi-turn rolling summary compaction, prompt versioning, injection shield |
 | `src/llm.py` | Unified LLM adapter with JSON Schema constrained decoding, exponential retry/fallback, cost meter & SSE streaming |
 | `src/mcp_server.py` | Standard JSON-RPC 2.0 MCP server (`tools/list`, `tools/call`) with RBAC, HITL & replay-protection gates |

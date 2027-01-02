@@ -34,10 +34,10 @@ class Settings(BaseSettings):
     use_structured_outputs: bool = True
 
     # Embedding & chunking strategy (deterministic hash by default for zero-dep CI;
-    # switchable to local Ollama nomic-embed-text & semantic dynamic chunking).
+    # "auto" selects AI NLP semantic chunking with Ollama 768d embeddings, sentence with hash).
     embedding_provider: Literal["hash", "ollama"] = "hash"
     ollama_embed_model: str = "nomic-embed-text"
-    chunk_strategy: Literal["fixed", "sentence", "semantic"] = "sentence"
+    chunk_strategy: Literal["auto", "fixed", "sentence", "semantic"] = "auto"
 
     # Local 8 GB VRAM orchestration & multi-format evidence vision parsing (v1.3).
     ollama_vision_model: str = "qwen3.5:4b"

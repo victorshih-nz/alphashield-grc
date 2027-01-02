@@ -273,6 +273,42 @@ def _default_action_for_posture(posture: str) -> SuggestedAction:
     return mapping.get(posture, "further_review")
 
 
+def posture_to_traffic_light(posture: str, *, auditor_status: str = "approved") -> str:
+    """Map a human auditor's recorded posture & status into Red / Amber / Green."""
+    p = str(posture or "").strip().lower()
+    st = str(auditor_status or "").strip().lower()
+    if p == "green":
+        return "green"
+    if p in {"evidence_stale", "ineffective"}:
+        return "red"
+    if p in {"design_adequate", "insufficient_evidence"}:
+        return "amber"
+    if p == "review_required":
+        return "red" if st == "rejected" else "amber"
+    return "red" if st == "rejected" else "amber"
+
+
+def enrich_effective_light(row: dict[str, Any]) -> dict[str, Any]:
+    """Attach `ai_traffic_light`, `effective_traffic_light`, and `auditor_overrode_light`."""
+    ai_light = str(row.get("traffic_light") or "pending").strip().lower()
+    aud_status = str(row.get("auditor_status") or "pending").strip().lower()
+    aud_posture = str(row.get("auditor_posture") or "").strip().lower()
+    if aud_status in {"approved", "rejected"}:
+        eff_light = posture_to_traffic_light(aud_posture, auditor_status=aud_status)
+    else:
+        eff_light = ai_light
+    return {
+        **row,
+        "ai_traffic_light": ai_light,
+        "effective_traffic_light": eff_light,
+        "auditor_overrode_light": bool(
+            aud_status in {"approved", "rejected"}
+            and ai_light in {"red", "amber", "green"}
+            and eff_light != ai_light
+        ),
+    }
+
+
 def _extract_iso_dates(text: str) -> list[date]:
     found: set[date] = set()
     for raw in _ISO_DATE_RE.findall(text):
@@ -1492,9 +1528,12 @@ class EvidenceScreeningService:
         else:
             ai_proposed_posture = "review_required"
 
-        expected_default = (
-            "green" if (traffic_light == "green" and approved) else ai_proposed_posture
-        )
+        if approved:
+            expected_default = "green" if traffic_light == "green" else ai_proposed_posture
+        else:
+            expected_default = (
+                "ineffective" if traffic_light == "green" else ai_proposed_posture
+            )
         raw_override = str(final_posture_override or "").strip().lower()
         if raw_override and raw_override in VALID_FINAL_POSTURES:
             final_posture = raw_override
@@ -1582,7 +1621,7 @@ class EvidenceScreeningService:
             )
             return {
                 "status": "approved_recorded",
-                "screening": updated or screening,
+                "screening": enrich_effective_light(updated or screening),
                 "decision": decision,
             }
 
@@ -1611,7 +1650,7 @@ class EvidenceScreeningService:
         )
         return {
             "status": "rejected",
-            "screening": updated or screening,
+            "screening": enrich_effective_light(updated or screening),
             "decision": decision,
         }
 
@@ -1625,16 +1664,27 @@ class EvidenceScreeningService:
         search: str | None = None,
     ) -> dict[str, Any]:
         """List evidence screening rows with global KPIs and multi-facet filtering."""
-        all_rows = [r for r in self.ensure_evidence_rows() if not is_standard_document(r)]
+        all_rows = [
+            enrich_effective_light(r)
+            for r in self.ensure_evidence_rows()
+            if not is_standard_document(r)
+        ]
+        light_order = {"red": 1, "amber": 2, "pending": 3, "green": 4}
+        all_rows.sort(
+            key=lambda r: (
+                light_order.get(str(r.get("effective_traffic_light") or "pending"), 5),
+                str(r.get("uploaded_at") or ""),
+            )
+        )
 
         total = len(all_rows)
-        red = sum(1 for r in all_rows if r.get("traffic_light") == "red")
-        amber = sum(1 for r in all_rows if r.get("traffic_light") == "amber")
-        green = sum(1 for r in all_rows if r.get("traffic_light") == "green")
+        red = sum(1 for r in all_rows if r.get("effective_traffic_light") == "red")
+        amber = sum(1 for r in all_rows if r.get("effective_traffic_light") == "amber")
+        green = sum(1 for r in all_rows if r.get("effective_traffic_light") == "green")
         pending = sum(
             1
             for r in all_rows
-            if r.get("traffic_light") == "pending"
+            if r.get("effective_traffic_light") == "pending"
             or r.get("screening_status") in {"pending", "running"}
         )
         stale_standard = sum(
@@ -1662,7 +1712,7 @@ class EvidenceScreeningService:
                 if tl_filter == "stale_standard":
                     if str(row.get("screening_status") or "").lower() != "stale_standard":
                         continue
-                elif str(row.get("traffic_light") or "").lower() != tl_filter:
+                elif str(row.get("effective_traffic_light") or "").lower() != tl_filter:
                     continue
 
             if org_filter and org_filter != "all":

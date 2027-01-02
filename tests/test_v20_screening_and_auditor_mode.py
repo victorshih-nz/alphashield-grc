@@ -536,3 +536,60 @@ def test_auditor_signoff_rbac_and_filtered_audit_ledger_export(tmp_path: Path) -
         assert csv_rows[1][4] == "green"
         assert csv_rows[1][6] == "replace_stale_evidence"
         assert csv_rows[1][7] == "YES"
+
+        # 5f. Effective Traffic Light updates KPIs & Screening filter + syncs to Tab 1!
+        after_scr = client.get("/api/screening").json()
+        by_doc = {item["doc_id"]: item for item in after_scr["items"]}
+        assert by_doc["FIN-EVD-002"]["ai_traffic_light"] == "red"
+        assert by_doc["FIN-EVD-002"]["effective_traffic_light"] == "green"
+        assert by_doc["FIN-EVD-002"]["auditor_overrode_light"] is True
+        # KPI counts reflect effective traffic light (FIN-EVD-002 moved red -> green!)
+        assert after_scr["summary"]["green"] == 3
+        assert after_scr["summary"]["red"] == 1
+        assert after_scr["summary"]["readiness_pct"] == 75.0
+
+        green_only = client.get("/api/screening", params={"traffic_light": "green"}).json()
+        assert "FIN-EVD-002" in {i["doc_id"] for i in green_only["items"]}
+
+        # Tab 1 Audit Q&A surfaces the verified human auditor decision from Screening
+        r_stream = client.post(
+            "/api/agent/stream",
+            json={
+                "query": "Check A.8.13 PostgreSQL backup restore drill freshness",
+                "require_approval": False,
+                "role": "auditor",
+            },
+        )
+        assert r_stream.status_code == 200
+        assert "Alice Auditor" in r_stream.text
+        assert '"effective_traffic_light": "green"' in r_stream.text
+
+        # Reverse sync: approving FIN-EVD-001 in Tab 1 updates Evidence Screening card too!
+        r_hitl = client.post(
+            "/api/agent/stream",
+            json={
+                "query": "Audit control A.5.15 privileged access & MFA evidence, prepare decision",
+                "require_approval": True,
+                "role": "auditor",
+            },
+        )
+        assert r_hitl.status_code == 200
+        threads = client.get("/api/agent/threads").json()["items"]
+        paused = next(t for t in threads if t["status"] == "awaiting_approval")
+        r_res = client.post(
+            "/api/agent/resume",
+            json={
+                "thread_id": paused["thread_id"],
+                "approved": True,
+                "reviewer": "Tab1 Lead Auditor",
+                "note": "Certified in Tab 1 Audit Q&A",
+                "role": "auditor",
+                "expected_checkpoint_id": paused["interrupt_payload"]["checkpoint_id"],
+                "expected_payload_sha256": paused["interrupt_payload"]["payload_sha256"],
+            },
+        )
+        assert r_res.status_code == 200
+        synced = {i["doc_id"]: i for i in client.get("/api/screening").json()["items"]}
+        assert synced["FIN-EVD-001"]["auditor_status"] == "approved"
+        assert synced["FIN-EVD-001"]["auditor_reviewer"] == "Tab1 Lead Auditor"
+        assert synced["FIN-EVD-001"]["effective_traffic_light"] == "green"

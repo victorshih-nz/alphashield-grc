@@ -534,6 +534,7 @@ def create_app(
                         "control_code": result.get("control_code"),
                         "proposed_posture": result.get("proposed_posture"),
                         "citations": result.get("citations", []),
+                        "prior_auditor_decisions": result.get("prior_auditor_decisions", []),
                         "prompt_injection_detected": result.get("prompt_injection_detected", False),
                         "interrupt_payload": result["interrupt_payload"],
                     }
@@ -552,6 +553,7 @@ def create_app(
                         "control_code": result.get("control_code"),
                         "prompt_injection_detected": result.get("prompt_injection_detected", False),
                         "citations": result.get("citations", []),
+                        "prior_auditor_decisions": result.get("prior_auditor_decisions", []),
                         "critic_passed": result.get("critic_passed", True),
                         "critic_feedback": result.get("critic_feedback", ""),
                         "retry_count": result.get("retry_count", 0),

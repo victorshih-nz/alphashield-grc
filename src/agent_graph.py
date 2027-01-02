@@ -363,6 +363,72 @@ class AuditAgentRuntime:
             "node_events": events,
         }
 
+    def _lookup_prior_auditor_decisions(
+        self, retrieved_chunks: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Return authoritative human auditor screening decisions for retrieved evidence docs."""
+        if not hasattr(self.db, "list_evidence_screenings"):
+            return []
+        doc_ids = {str(c.get("doc_id") or "") for c in retrieved_chunks if c.get("doc_id")}
+        if not doc_ids:
+            return []
+        from src.screening import enrich_effective_light
+
+        matched: list[dict[str, Any]] = []
+        for row in self.db.list_evidence_screenings():
+            if str(row.get("doc_id") or "") not in doc_ids:
+                continue
+            aud_status = str(row.get("auditor_status") or "pending").lower()
+            if aud_status not in {"approved", "rejected"}:
+                continue
+            enriched = enrich_effective_light(row)
+            matched.append(
+                {
+                    "doc_id": enriched["doc_id"],
+                    "title": enriched.get("title") or enriched["doc_id"],
+                    "auditor_status": aud_status,
+                    "auditor_posture": enriched.get("auditor_posture") or "",
+                    "effective_traffic_light": enriched.get("effective_traffic_light") or "amber",
+                    "ai_traffic_light": enriched.get("ai_traffic_light") or "pending",
+                    "auditor_action": enriched.get("auditor_action") or "",
+                    "auditor_reviewer": enriched.get("auditor_reviewer") or "",
+                    "auditor_note": enriched.get("auditor_note") or "",
+                    "decision_id": enriched.get("decision_id") or "",
+                    "reviewed_at": enriched.get("reviewed_at") or "",
+                }
+            )
+        return matched
+
+    def _sync_decision_to_screenings(
+        self,
+        citations: list[dict[str, Any]],
+        *,
+        auditor_status: str,
+        auditor_posture: str,
+        auditor_action: str,
+        auditor_note: str,
+        auditor_reviewer: str,
+        decision_id: str,
+    ) -> None:
+        """Propagate Tab 1 human sign-off back to matching Evidence Screening cards."""
+        if not hasattr(self.db, "update_screening_auditor_decision"):
+            return
+        seen: set[str] = set()
+        for cite in citations:
+            did = str(cite.get("doc_id") or "").strip()
+            if not did or did in seen or did == "UNGROUNDED":
+                continue
+            seen.add(did)
+            self.db.update_screening_auditor_decision(
+                did,
+                auditor_status=auditor_status,
+                auditor_posture=auditor_posture,
+                auditor_action=auditor_action,
+                auditor_note=auditor_note,
+                auditor_reviewer=auditor_reviewer,
+                decision_id=decision_id,
+            )
+
     def _assessor_agent(self, state: AuditState) -> dict[str, Any]:
         t0 = time.perf_counter()
         built = self.ctx.build_context(
@@ -373,13 +439,29 @@ class AuditAgentRuntime:
             max_context_tokens=self.settings.max_context_tokens,
             critic_feedback=state["critic_feedback"] if state["retry_count"] > 0 else None,
         )
+        prior_decisions = self._lookup_prior_auditor_decisions(state["retrieved_chunks"])
+        user_prompt = built.user_prompt
+        if prior_decisions:
+            dec_lines = [
+                f"- {d['doc_id']} ({d['title']}): Human Auditor {d['auditor_status'].upper()} -> "
+                f"{d['effective_traffic_light'].upper()} ({d['auditor_posture']}) by "
+                f"{d['auditor_reviewer']} [Decision {d['decision_id']}] | Note: {d['auditor_note']}"
+                for d in prior_decisions[:5]
+            ]
+            user_prompt = (
+                f"{user_prompt}\n\n"
+                "## Verified Human Auditor Decisions (Authoritative Context)\n"
+                + "\n".join(dec_lines)
+                + "\nAcknowledge these verified human auditor determinations when summarizing."
+            )
+
         injection_detected = len(built.injection_matches) > 0
         # Trigger intentional ungrounded test only on pass 0 so retry proves self-correction.
         force_bad = bool(state.get("force_ungrounded_test")) and state["retry_count"] == 0
 
         llm_res = self.llm.generate(
             built.system_prompt,
-            built.user_prompt,
+            user_prompt,
             control_code=state.get("control_code"),
             retrieved_chunks=state["retrieved_chunks"],
             prompt_injection_detected=injection_detected,
@@ -617,6 +699,15 @@ class AuditAgentRuntime:
                     }
                 )
                 status, final_posture_out = "approved_recorded", final_posture
+                self._sync_decision_to_screenings(
+                    state["citations"],
+                    auditor_status="approved",
+                    auditor_posture=final_posture,
+                    auditor_action=action_required,
+                    auditor_note=note or "Approved in Audit Q&A.",
+                    auditor_reviewer=reviewer,
+                    decision_id=str(dec["id"]),
+                )
                 override_note = (
                     f" [Auditor Override from `{ai_proposed}`]" if human_override else ""
                 )
@@ -631,7 +722,7 @@ class AuditAgentRuntime:
             action_required = (
                 raw_action if raw_action in VALID_ACTIONS else "further_review"
             )
-            self.db.insert_audit_decision(
+            dec_rej = self.db.insert_audit_decision(
                 thread_id=state["thread_id"],
                 checkpoint_id=checkpoint_id,
                 payload_sha256=payload_sha256,
@@ -644,6 +735,15 @@ class AuditAgentRuntime:
                 reviewer=reviewer,
                 note=note or "Rejected during human-in-the-loop review.",
                 citations=state["citations"],
+            )
+            self._sync_decision_to_screenings(
+                state["citations"],
+                auditor_status="rejected",
+                auditor_posture=ai_proposed,
+                auditor_action=action_required,
+                auditor_note=note or "Rejected during human-in-the-loop review.",
+                auditor_reviewer=reviewer,
+                decision_id=str(dec_rej["id"]),
             )
             status, final_posture_out = "rejected", ai_proposed
             answer = (
@@ -887,6 +987,9 @@ class AuditAgentRuntime:
             "dashboard_posture": posture_to_dashboard_color(posture, human_approved=human_approved),
             "answer": values.get("final_answer") or values.get("candidate_answer", ""),
             "citations": values.get("citations", []),
+            "prior_auditor_decisions": self._lookup_prior_auditor_decisions(
+                values.get("retrieved_chunks") or values.get("citations") or []
+            ),
             "prompt_injection_detected": bool(values.get("prompt_injection_detected")),
             "critic_passed": bool(values.get("critic_passed")),
             "critic_feedback": values.get("critic_feedback", ""),

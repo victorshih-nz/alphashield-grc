@@ -3193,6 +3193,56 @@ pre {
   color: var(--ink-500);
 }
 
+/* ==========================================================================
+   Tab 1 Verified Human Auditor Decisions Banner & Screening Override Pill
+   ========================================================================== */
+
+.auditor-decisions-banner {
+  margin: 0 0 12px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: #f0fdf4;
+  border: 1px solid #86efac;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.auditor-decisions-banner.has-red {
+  background: #fef2f2;
+  border-color: #fca5a5;
+}
+
+.auditor-decisions-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--ink-900);
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.auditor-decision-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--ink-700);
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+}
+
+.scr-override-pill {
+  font-size: 11px;
+  font-weight: 700;
+}
+
 .raw-viewer-pre {
   margin: 0;
   padding: 14px 16px;

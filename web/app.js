@@ -218,6 +218,7 @@ const state = {
     activePosture: "",
     activeControl: "",
     activeCitations: [],
+    activePriorDecisions: [],
     activeToolCalls: [],
     activeContext: null,
     activeInjection: false,
@@ -1017,13 +1018,26 @@ function populateScreeningFilterFacets(items = []) {
 }
 
 function renderTrafficLightPill(item) {
-  const light = String(item.traffic_light || "pending").toLowerCase().trim();
+  const light = String(item.effective_traffic_light || item.traffic_light || "pending")
+    .toLowerCase()
+    .trim();
   const status = String(item.screening_status || "pending").toLowerCase().trim();
+  const audStatus = String(item.auditor_status || "pending").toLowerCase().trim();
+  const isReviewed = audStatus === "approved" || audStatus === "rejected";
   if (status === "running") {
     return '<span class="pill pill-blue is-pulsing">SCREENING…</span>';
   }
   if (status === "failed") {
     return '<span class="pill pill-red">FAILED · Retry Needed</span>';
+  }
+  if (isReviewed) {
+    if (light === "green") {
+      return '<span class="pill pill-green">CERTIFIED GREEN · Auditor Verified</span>';
+    }
+    if (light === "red") {
+      return `<span class="pill pill-red">AUDITOR RED · ${audStatus === "rejected" ? "Rejected" : "Non-Conformity"}</span>`;
+    }
+    return '<span class="pill pill-amber">AUDITOR AMBER · Review / Supplement</span>';
   }
   if (light === "red") {
     return '<span class="pill pill-red">RED · Action Required</span>';
@@ -1078,8 +1092,16 @@ function renderScreeningList() {
   listEl.innerHTML = items
     .map((item) => {
       const docId = item.doc_id || "";
-      const lightRaw = String(item.traffic_light || "pending").toLowerCase().trim();
+      const lightRaw = String(item.effective_traffic_light || item.traffic_light || "pending")
+        .toLowerCase()
+        .trim();
       const light = ["red", "amber", "green", "pending"].includes(lightRaw) ? lightRaw : "pending";
+      const aiLight = String(item.ai_traffic_light || item.traffic_light || "pending")
+        .toLowerCase()
+        .trim();
+      const overridePillHtml = item.auditor_overrode_light
+        ? `<span class="pill pill-violet scr-override-pill mono">AI: ${escapeHtml(aiLight.toUpperCase())} → Auditor: ${escapeHtml(light.toUpperCase())}</span>`
+        : "";
       const screenStatus = String(item.screening_status || "pending").toLowerCase().trim();
       const isStale = screenStatus === "stale_standard";
       const audStatus = String(item.auditor_status || "pending").toLowerCase().trim();
@@ -1187,12 +1209,12 @@ function renderScreeningList() {
 
       const postureOptions = [
         ["", "Accept AI Suggestion (default)"],
-        ["green", "green — Compliant (Auditor Verified)"],
-        ["design_adequate", "design_adequate — Adequate (Pending)"],
-        ["insufficient_evidence", "insufficient_evidence — Missing Proof"],
-        ["evidence_stale", "evidence_stale — Expired / Overdue"],
-        ["ineffective", "ineffective — Policy / Law Conflict"],
-        ["review_required", "review_required — Escalate / Quarantine"],
+        ["green", "GREEN — Compliant (Auditor Certified)"],
+        ["insufficient_evidence", "AMBER — Needs Supplement / Missing Proof"],
+        ["design_adequate", "AMBER — Design Adequate (Pending Proof)"],
+        ["evidence_stale", "RED — Stale / Expired Evidence"],
+        ["ineffective", "RED — Non-Compliant / Policy Conflict"],
+        ["review_required", "RED / AMBER — Escalate / Quarantine"],
       ]
         .map(
           ([val, lbl]) =>
@@ -1225,6 +1247,7 @@ function renderScreeningList() {
             <div class="scr-card-title-block">
               <div class="scr-card-title-row">
                 ${renderTrafficLightPill(item)}
+                ${overridePillHtml}
                 <h3 class="scr-card-title">${escapeHtml(title)}</h3>
               </div>
               <div class="scr-card-badges">
@@ -2223,6 +2246,7 @@ async function resumeInterrupt(approved) {
     showToast(approved ? "Checkpoint approved & MCP decision recorded." : "Checkpoint rejected & thread closed.", approved ? "success" : "warn");
     refreshThreads({ autoOpenPaused: false });
     loadAuditDecisions();
+    loadScreening({ silent: true });
     refreshHealth();
   } catch (err) {
     resultBox.className = "hitl-result alert-error";
@@ -2274,6 +2298,7 @@ async function runAgentStream(event) {
   state.agent.activePosture = "";
   state.agent.activeControl = "";
   state.agent.activeCitations = [];
+  state.agent.activePriorDecisions = [];
   state.agent.activeToolCalls = [];
   state.agent.activeContext = null;
   state.agent.activeInjection = false;
@@ -2283,6 +2308,7 @@ async function runAgentStream(event) {
   resetDag("Starting LangGraph Stream…", "pill-blue");
   renderInterruptCard(null);
   renderInjectionBanner();
+  renderPriorAuditorDecisionsBanner();
   updateContextPill(null);
   renderResponseBadges();
   renderCitations();
@@ -2386,6 +2412,48 @@ function processSseFrame(frame) {
   handleSseEvent(type, payload);
 }
 
+function renderPriorAuditorDecisionsBanner() {
+  const el = $("agent-auditor-decisions-banner");
+  if (!el) return;
+  const list = state.agent.activePriorDecisions || [];
+  if (!list.length) {
+    el.hidden = true;
+    el.className = "auditor-decisions-banner";
+    el.innerHTML = "";
+    return;
+  }
+  const hasRed = list.some((d) => String(d.effective_traffic_light || "").toLowerCase() === "red");
+  el.className = `auditor-decisions-banner${hasRed ? " has-red" : ""}`;
+  el.hidden = false;
+  const rowsHtml = list
+    .map((d) => {
+      const light = String(d.effective_traffic_light || "amber").toLowerCase();
+      const pillCls = light === "green" ? "pill-green" : light === "red" ? "pill-red" : "pill-amber";
+      const label =
+        light === "green"
+          ? "CERTIFIED GREEN"
+          : light === "red"
+          ? "AUDITOR RED"
+          : "AUDITOR AMBER";
+      return `
+        <div class="auditor-decision-row">
+          <span class="pill ${pillCls}">${escapeHtml(label)}</span>
+          <strong>${escapeHtml(d.title || d.doc_id)}</strong>
+          <span class="mono muted-sm">(${escapeHtml(d.auditor_posture || light)})</span>
+          <span>by <span class="mono">${escapeHtml(d.auditor_reviewer || "auditor")}</span></span>
+          ${d.decision_id ? `<span class="pill pill-grey pill-xs mono">${escapeHtml(d.decision_id)}</span>` : ""}
+          ${d.auditor_note ? `<span>· ${escapeHtml(d.auditor_note)}</span>` : ""}
+        </div>`;
+    })
+    .join("");
+  el.innerHTML = `
+    <div class="auditor-decisions-head">
+      <span>Verified Human Auditor Decisions on Referenced Evidence</span>
+      <span class="pill pill-grey pill-xs mono">${escapeHtml(list.length)} synced</span>
+    </div>
+    ${rowsHtml}`;
+}
+
 function handleSseEvent(type, payload) {
   if (payload.prompt_injection_detected === true) {
     state.agent.activeInjection = true;
@@ -2476,6 +2544,10 @@ function handleSseEvent(type, payload) {
         state.agent.activeCitations = normalizeCitations(payload.citations);
         renderCitations();
       }
+      if (Array.isArray(payload.prior_auditor_decisions)) {
+        state.agent.activePriorDecisions = payload.prior_auditor_decisions;
+        renderPriorAuditorDecisionsBanner();
+      }
       renderResponseBadges();
       renderActiveStream();
       renderInterruptCard(payload);
@@ -2494,6 +2566,10 @@ function handleSseEvent(type, payload) {
       }
       if (Array.isArray(payload.citations) && payload.citations.length) {
         state.agent.activeCitations = normalizeCitations(payload.citations);
+      }
+      if (Array.isArray(payload.prior_auditor_decisions)) {
+        state.agent.activePriorDecisions = payload.prior_auditor_decisions;
+        renderPriorAuditorDecisionsBanner();
       }
       const doneCalls = Array.isArray(payload.mcp_calls)
         ? payload.mcp_calls
